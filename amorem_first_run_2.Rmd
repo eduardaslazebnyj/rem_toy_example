@@ -1,0 +1,711 @@
+---
+title: "First AMOREM Run"
+output: html_notebook
+---
+
+This notebook runs the first Relational Event Model (REM) on the citation
+network, using the `amorem` package. The single question here is whether
+preferential attachment holds: are decisions that have already accumulated
+more citations subsequently more likely to be chosen as citation targets?
+
+Feature sections 9–12 build the full covariate set — endogenous, exogenous,
+multiplex, and centrality — for future model extensions. Section 13 fits the
+first model using only `receiver_indegree`.
+
+## 0 · Setup
+
+Check that every required package is installed, then load them.
+
+```{r setup}
+required_packages <- c("readxl", "dplyr", "survival", "amorem")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    paste0(
+      "Missing package(s): ", paste(missing_packages, collapse = ", "), "\n",
+      "Install the missing package(s), then rerun the script."
+    )
+  )
+}
+
+library(readxl)
+library(dplyr)
+library(survival)
+library(amorem)
+
+cat("amorem version:", as.character(packageVersion("amorem")), "\n")
+```
+
+## 1 · Load data
+
+Choose the Excel workbook. It must contain a `node_table` sheet and an
+`event_table` sheet.
+
+```{r load-data}
+cat("Choose the Excel file containing node_table and event_table.\n")
+file_path <- file.choose()
+cat("Selected file:", file_path, "\n")
+
+nodes_raw  <- read_excel(file_path, sheet = "node_table")
+events_raw <- read_excel(file_path, sheet = "event_table")
+```
+
+## 2 · Column validation
+
+Fail fast if any required columns are missing.
+
+```{r validate-columns}
+required_node_cols  <- c("node_id", "date")
+required_event_cols <- c("source", "target", "edge_type", "date")
+
+missing_node_cols  <- setdiff(required_node_cols,  names(nodes_raw))
+missing_event_cols <- setdiff(required_event_cols, names(events_raw))
+
+if (length(missing_node_cols) > 0)
+  stop("node_table is missing: ", paste(missing_node_cols, collapse = ", "))
+
+if (length(missing_event_cols) > 0)
+  stop("event_table is missing: ", paste(missing_event_cols, collapse = ", "))
+
+cat("Column checks passed.\n")
+```
+
+## 3 · Date parsing helper
+
+A single helper that handles Excel serial dates, `Date`/`POSIXct` objects,
+and the most common text formats.
+
+```{r date-helper}
+to_date <- function(x) {
+  if (inherits(x, "Date"))   return(x)
+  if (inherits(x, "POSIXt")) return(as.Date(x))
+
+  if (is.numeric(x))
+    return(as.Date(x, origin = "1899-12-30"))
+
+  x   <- trimws(as.character(x))
+  out <- as.Date(rep(NA_character_, length(x)))
+
+  for (fmt in c("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y")) {
+    missing <- is.na(out) & !is.na(x) & nzchar(x)
+    if (!any(missing)) break
+    out[missing] <- as.Date(x[missing], format = fmt)
+  }
+  out
+}
+```
+
+## 4 · Clean node table
+
+Parse dates, drop rows with missing IDs or dates, and deduplicate. If the
+workbook contains an `in_final_commission` flag, use it to restrict the node
+universe to relevant decisions only.
+
+```{r clean-nodes}
+nodes_clean <- nodes_raw %>%
+  mutate(
+    node_id   = trimws(as.character(node_id)),
+    node_date = to_date(date)
+  ) %>%
+  filter(!is.na(node_id), node_id != "", !is.na(node_date)) %>%
+  distinct(node_id, .keep_all = TRUE)
+
+if ("in_final_commission" %in% names(nodes_clean)) {
+  include_flag <- tolower(trimws(as.character(nodes_clean$in_final_commission)))
+  nodes_clean  <- nodes_clean[include_flag %in% c("true", "1", "yes"), , drop = FALSE]
+  cat("Using in_final_commission == TRUE to define the node universe.\n")
+}
+
+if (nrow(nodes_clean) == 0)
+  stop("No usable nodes remain after cleaning.")
+
+cat("Usable nodes:", nrow(nodes_clean), "\n")
+if ("node_type" %in% names(nodes_clean))
+  print(table(nodes_clean$node_type, useNA = "ifany"))
+```
+
+## 5 · Filter to citation events
+
+Keep only `edge_type == "citation"` rows where both sender and receiver are in
+the cleaned node universe, and where the receiver was created strictly before
+the event date (no contemporaneous or future citations).
+
+```{r filter-citations}
+receiver_dates <- nodes_clean %>%
+  select(receiver = node_id, receiver_date = node_date)
+
+citations <- events_raw %>%
+  transmute(
+    sender     = trimws(as.character(source)),
+    receiver   = trimws(as.character(target)),
+    edge_type  = tolower(trimws(as.character(edge_type))),
+    event_date = to_date(date)
+  ) %>%
+  filter(edge_type == "citation") %>%
+  filter(
+    !is.na(sender), sender != "",
+    !is.na(receiver), receiver != "",
+    !is.na(event_date),
+    sender   %in% nodes_clean$node_id,
+    receiver %in% nodes_clean$node_id
+  ) %>%
+  distinct(sender, receiver, event_date) %>%
+  left_join(receiver_dates, by = "receiver") %>%
+  { n_before <<- nrow(.); . } %>%
+  filter(receiver_date < event_date) %>%
+  select(-receiver_date) %>%
+  arrange(event_date, sender, receiver)
+
+cat("Citation rows before temporal check:", n_before, "\n")
+cat("Citation rows used in model:        ", nrow(citations), "\n")
+cat("Dropped (receiver not strictly before event):", n_before - nrow(citations), "\n")
+
+if (nrow(citations) == 0)
+  stop("No citation events remain after cleaning and temporal checks.")
+```
+
+## 6 · Create REM time variable
+
+Express each event as days elapsed since the earliest node in the dataset.
+Also assign a unique stratum ID — one per observed citation event.
+
+```{r rem-time}
+origin <- min(nodes_clean$node_date, na.rm = TRUE)
+
+citations <- citations %>%
+  mutate(
+    time    = as.numeric(event_date - origin),
+    stratum = row_number()
+  )
+
+cat("Time origin:", format(origin), "\n")
+cat("Time range:", min(citations$time), "to", max(citations$time), "days\n")
+```
+
+## 7 · Sample up to five controls per event
+
+For each observed citation at time *t*, we draw up to **k = 5** controls
+without replacement from the valid risk set. A valid control must satisfy all
+three conditions simultaneously:
+
+1. **Temporal eligibility** — the candidate was created strictly before *t*.
+2. **Not the sender** — a document cannot cite itself.
+3. **Not already cited by this sender** — each (sender, receiver) pair can
+   fire at most once. This excludes the other targets cited in the current
+   publication event *and* any targets this sender cited in earlier
+   publications, giving the set of nodes the sender genuinely *could still*
+   cite.
+
+When the eligible pool contains fewer than k nodes (common for early events),
+we draw as many as available. `survival::clogit` handles variable numbers of
+controls per stratum correctly.
+
+```{r sample-controls}
+k <- 5L
+
+# Fast node-date lookup by name
+node_dates_vec <- setNames(nodes_clean$node_date, nodes_clean$node_id)
+
+# All actual targets per (sender, event_date) — excluded from current pool
+actual_targets <- citations %>%
+  group_by(sender, event_date) %>%
+  summarise(cited_now = list(unique(receiver)), .groups = "drop")
+
+# All prior citations per sender (by time, for retrospective filtering)
+prior_by_sender <- citations %>%
+  select(sender, receiver, time) %>%
+  group_by(sender) %>%
+  summarise(
+    prior_receivers = list(receiver),
+    prior_times     = list(time),
+    .groups         = "drop"
+  )
+prior_lookup <- setNames(
+  lapply(seq_len(nrow(prior_by_sender)), function(i)
+    list(r = prior_by_sender$prior_receivers[[i]],
+         t = prior_by_sender$prior_times[[i]])),
+  prior_by_sender$sender
+)
+
+sampling_data <- citations %>%
+  left_join(actual_targets, by = c("sender", "event_date"))
+
+set.seed(123)
+
+controls_list <- lapply(seq_len(nrow(sampling_data)), function(i) {
+  e <- sampling_data[i, ]
+
+  # Condition 1: temporal eligibility
+  pool <- nodes_clean$node_id[node_dates_vec[nodes_clean$node_id] < e$event_date]
+
+  # Condition 2: exclude sender
+  pool <- setdiff(pool, e$sender)
+
+  # Condition 3a: exclude current-batch citations
+  pool <- setdiff(pool, e$cited_now[[1]])
+
+  # Condition 3b: exclude cumulative prior citations by this sender
+  if (e$sender %in% names(prior_lookup)) {
+    pl   <- prior_lookup[[e$sender]]
+    prev <- pl$r[pl$t < e$time]
+    pool <- setdiff(pool, prev)
+  }
+
+  if (length(pool) == 0L) return(NULL)
+
+  n_draw  <- min(k, length(pool))
+  sampled <- sample(pool, n_draw, replace = FALSE)
+
+  data.frame(
+    stratum  = e$stratum,
+    event    = 0L,
+    sender   = e$sender,
+    receiver = sampled,
+    time     = e$time,
+    stringsAsFactors = FALSE
+  )
+})
+
+controls <- bind_rows(controls_list)
+
+if (nrow(controls) == 0)
+  stop("No valid controls could be sampled from the risk sets.")
+
+valid_strata <- unique(controls$stratum)
+
+cases <- citations %>%
+  filter(stratum %in% valid_strata) %>%
+  transmute(stratum, event = 1L, sender, receiver, time)
+
+cc <- bind_rows(cases, controls) %>%
+  arrange(time, stratum, desc(event))
+
+cat("Citation events (cases):      ", nrow(cases), "\n")
+cat("Events dropped (empty pool):  ", nrow(citations) - nrow(cases), "\n")
+cat("Total control rows:           ", nrow(controls), "\n")
+cat("Case-control strata:          ", n_distinct(cc$stratum), "\n")
+```
+
+### Control count distribution
+
+```{r control-distribution}
+control_counts <- controls %>%
+  group_by(stratum) %>%
+  summarise(n_controls = n(), .groups = "drop")
+
+cat("Controls per stratum:\n")
+print(table(control_counts$n_controls, dnn = "n_controls"))
+cat(sprintf("Strata with fewer than k=%d controls: %.1f%%\n",
+            k, mean(control_counts$n_controls < k) * 100))
+```
+
+## 8 · Sanity check
+
+Every stratum must have exactly one case and at least one control.
+
+```{r sanity-check}
+stratum_check <- cc %>%
+  group_by(stratum) %>%
+  summarise(
+    n_cases    = sum(event == 1L),
+    n_controls = sum(event == 0L),
+    .groups    = "drop"
+  )
+
+bad <- stratum_check %>% filter(n_cases != 1L | n_controls < 1L)
+
+if (nrow(bad) > 0)
+  stop("Case-control construction failed: ", nrow(bad),
+       " strata violate the 1 case / >=1 control rule.")
+
+cat("Sanity check passed: all strata have 1 case and >= 1 control.\n")
+```
+
+---
+
+## 9 · Endogenous features
+
+Endogenous features summarise the network history H_t at event time *t*. They
+are functions of prior citation events only — never of the current event or
+future events. Controls read the true history but never write to it (enforced
+via `history_log`).
+
+The features computed here are:
+
+- **`receiver_indegree`** — total in-citations accumulated by the candidate
+  target up to *t*.
+- **`receiver_outdegree`** — how many citations the candidate target itself
+  made in its own publication. Since each document publishes once, this is
+  static and counts the breadth of a decision's own reasoning.
+- **`time_since_last_citation`** — days since the candidate last received a
+  citation before *t*. `NA` if it has never been cited before.
+- **`recent_citations_5y`** — in-citations received in the five years
+  immediately before *t*, capturing citation bursts.
+
+```{r endogenous-features}
+history <- citations %>% select(sender, receiver, time)
+
+# --- receiver_indegree via amorem (uses C++ fast path) ---
+cc_endog <- amorem::endogenous_features(
+  cc,
+  stats       = "receiver_indegree",
+  history_log = history
+)
+
+# --- receiver_outdegree (static: how many citations the receiver itself made) ---
+outdegree_lookup <- citations %>%
+  group_by(sender) %>%
+  summarise(receiver_outdegree = n(), .groups = "drop") %>%
+  rename(receiver = sender)
+
+cc_endog <- cc_endog %>%
+  left_join(outdegree_lookup, by = "receiver") %>%
+  mutate(receiver_outdegree = coalesce(receiver_outdegree, 0L))
+
+# --- time_since_last_citation and recent_citations_5y (manual row-wise) ---
+window_days <- 5 * 365.25
+
+time_since_last <- vapply(seq_len(nrow(cc_endog)), function(i) {
+  r     <- cc_endog$receiver[i]
+  t     <- cc_endog$time[i]
+  prior <- history$time[history$receiver == r & history$time < t]
+  if (length(prior) == 0L) return(NA_real_)
+  t - max(prior)
+}, numeric(1))
+
+recent_5y <- vapply(seq_len(nrow(cc_endog)), function(i) {
+  r <- cc_endog$receiver[i]
+  t <- cc_endog$time[i]
+  sum(history$receiver == r &
+        history$time <  t &
+        history$time >= t - window_days)
+}, integer(1))
+
+cc_endog <- cc_endog %>%
+  mutate(
+    time_since_last_citation = time_since_last,
+    recent_citations_5y      = recent_5y
+  )
+
+cat("Endogenous feature summary:\n")
+print(summary(cc_endog[, c("receiver_indegree", "receiver_outdegree",
+                            "time_since_last_citation", "recent_citations_5y")]))
+cat("NAs in time_since_last_citation (never cited before):",
+    sum(is.na(cc_endog$time_since_last_citation)), "\n")
+```
+
+---
+
+## 10 · Exogenous features
+
+Exogenous features come from node attributes in the node table — they do not
+depend on the citation history and do not change as the network evolves (with
+the exception of `receiver_age`, which is time-varying because it measures
+age *at the moment of the focal event*).
+
+The features computed here are:
+
+- **`receiver_age_log`** — log(1 + age in years) of the candidate target at
+  event time *t*. Older decisions have had more time to accumulate citations
+  purely by exposure, so this is an important control.
+- **`receiver_publication_year`** — the calendar year the candidate was
+  published. Captures any secular trend in citation practice.
+- **`receiver_type_*`** — indicator variables for the candidate's institution
+  (GC, CJEU, EC). One level serves as the reference.
+- **`same_institution`** — binary flag for whether sender and candidate share
+  the same institution. Tests institutional homophily.
+- **`institution_pair_*`** — dummy variables for all sender × receiver
+  institution combinations. A superset of `same_institution` that allows
+  asymmetric mixing.
+
+Note: sender-level variables (e.g., sender institution) cancel from the
+conditional logit likelihood because the sender is identical for the case and
+all controls within a stratum. They are computed here for completeness but
+will not be identifiable in the clogit fit.
+
+```{r exogenous-features}
+if (!"node_type" %in% names(nodes_clean))
+  stop("node_table has no 'node_type' column — institution features unavailable.")
+
+node_attrs <- nodes_clean %>%
+  select(node_id, node_type, node_date)
+
+cc_exog <- cc %>%
+  # Attach receiver attributes
+  left_join(node_attrs %>% rename(receiver = node_id,
+                                  receiver_type = node_type,
+                                  receiver_date = node_date),
+            by = "receiver") %>%
+  # Attach sender attributes (for institution pair; not identifiable in clogit)
+  left_join(node_attrs %>% rename(sender = node_id,
+                                  sender_type = node_type),
+            by = "sender") %>%
+  mutate(
+    # Age of receiver at event time (days → years, log-transformed)
+    receiver_age_years = as.numeric(as.Date(origin) + time - receiver_date) / 365.25,
+    receiver_age_log   = log1p(pmax(receiver_age_years, 0)),
+
+    # Publication year of receiver
+    receiver_publication_year = as.integer(format(receiver_date, "%Y")),
+
+    # Receiver institution dummies (EC is the reference level)
+    receiver_is_gc   = as.integer(receiver_type == "GC"),
+    receiver_is_cjeu = as.integer(receiver_type == "CJEU"),
+
+    # Institutional homophily
+    same_institution = as.integer(sender_type == receiver_type),
+
+    # Sender × receiver institution pair
+    institution_pair = paste(sender_type, receiver_type, sep = "_to_")
+  ) %>%
+  select(-receiver_age_years, -receiver_date)
+
+# Expand institution_pair into dummy variables (reference: EC_to_EC)
+pair_levels   <- sort(unique(cc_exog$institution_pair))
+ref_level     <- "EC_to_EC"
+dummy_levels  <- setdiff(pair_levels, ref_level)
+
+for (lv in dummy_levels) {
+  col_name <- paste0("pair_", gsub("[^A-Za-z]", "_", lv))
+  cc_exog[[col_name]] <- as.integer(cc_exog$institution_pair == lv)
+}
+
+cat("Exogenous feature summary:\n")
+print(summary(cc_exog[, c("receiver_age_log", "receiver_publication_year",
+                           "receiver_is_gc", "receiver_is_cjeu",
+                           "same_institution")]))
+cat("\nInstitution pair distribution (cases only):\n")
+print(table(cc_exog$institution_pair[cc_exog$event == 1L]))
+```
+
+---
+
+## 11 · Multiplex / appeal layer features
+
+The appeal layer (GC reviewing EC decisions; CJEU reviewing GC judgments)
+records procedural prominence. A decision that has been appealed has received
+heightened scrutiny and institutional attention, which may independently raise
+its citation rate. These features are **time-varying**: only appeals that
+occurred strictly before the focal event *t* are counted.
+
+The features computed here are:
+
+- **`receiver_has_been_appealed`** — binary: has the candidate target received
+  at least one appeal edge before *t*?
+- **`receiver_n_appeals`** — count of appeal edges received before *t*.
+- **`receiver_appealed_to_cjeu`** — binary: has the candidate been appealed
+  all the way to the CJEU (the highest level), indicating maximum
+  institutional prominence?
+
+```{r multiplex-features}
+# Extract appeal edges from the raw event table
+appeals_raw <- events_raw %>%
+  transmute(
+    appeal_source = trimws(as.character(source)),
+    appeal_target = trimws(as.character(target)),
+    edge_type     = tolower(trimws(as.character(edge_type))),
+    appeal_date   = to_date(date)
+  ) %>%
+  filter(edge_type == "appeal",
+         !is.na(appeal_source), appeal_source != "",
+         !is.na(appeal_target), appeal_target != "",
+         !is.na(appeal_date),
+         appeal_source %in% nodes_clean$node_id,
+         appeal_target %in% nodes_clean$node_id) %>%
+  mutate(appeal_time = as.numeric(appeal_date - origin))
+
+cat("Appeal edges available:", nrow(appeals_raw), "\n")
+if ("node_type" %in% names(nodes_clean)) {
+  appealer_types <- appeals_raw %>%
+    left_join(nodes_clean %>% select(node_id, node_type),
+              by = c("appeal_source" = "node_id"))
+  cat("Appeals by source institution:\n")
+  print(table(appealer_types$node_type, useNA = "ifany"))
+}
+
+# For each row in cc, count appeal edges received by receiver before event time
+receiver_appeals <- vapply(seq_len(nrow(cc)), function(i) {
+  r <- cc$receiver[i]
+  t <- cc$time[i]
+  sum(appeals_raw$appeal_target == r & appeals_raw$appeal_time < t)
+}, integer(1))
+
+# Identify CJEU-sourced appeals (highest court, maximum prominence)
+cjeu_ids <- nodes_clean$node_id[
+  "node_type" %in% names(nodes_clean) &
+  nodes_clean$node_type == "CJEU"
+]
+
+receiver_cjeu_appeals <- vapply(seq_len(nrow(cc)), function(i) {
+  r <- cc$receiver[i]
+  t <- cc$time[i]
+  sum(appeals_raw$appeal_target == r &
+        appeals_raw$appeal_time  < t &
+        appeals_raw$appeal_source %in% cjeu_ids)
+}, integer(1))
+
+cc_multiplex <- cc %>%
+  mutate(
+    receiver_has_been_appealed  = as.integer(receiver_appeals > 0),
+    receiver_n_appeals          = receiver_appeals,
+    receiver_appealed_to_cjeu   = as.integer(receiver_cjeu_appeals > 0)
+  )
+
+cat("\nMultiplex feature summary (all rows):\n")
+print(summary(cc_multiplex[, c("receiver_has_been_appealed",
+                                "receiver_n_appeals",
+                                "receiver_appealed_to_cjeu")]))
+cat("\nAppeal status among cases:\n")
+cases_mp <- cc_multiplex[cc_multiplex$event == 1L, ]
+cat("  receiver_has_been_appealed:", mean(cases_mp$receiver_has_been_appealed), "\n")
+cat("  receiver_appealed_to_cjeu: ", mean(cases_mp$receiver_appealed_to_cjeu), "\n")
+```
+
+---
+
+## 12 · Centrality features
+
+Katz centrality captures global influence by counting all directed citation
+paths into a node, weighting longer paths by a decay factor α. On a DAG
+(which the citation network is — newer documents always cite older ones) the
+Katz sum is finite and can be computed in topological order without matrix
+inversion.
+
+The computation is **time-varying**: at each event time *t*, only citation
+edges that fired strictly before *t* are included. Nodes that existed before
+*t* but had received no citations yet are assigned the baseline value 1.
+
+The feature computed here is:
+
+- **`receiver_katz`** — Katz centrality of the candidate target in the
+  citation subgraph at *t⁻*, with attenuation factor `alpha`.
+
+The decay parameter `alpha` must be strictly less than the reciprocal of
+the largest eigenvalue of the adjacency matrix. For citation DAGs the
+spectral radius equals the maximum in-degree, so `alpha = 1 / (1 + max_indegree)`
+is a conservative safe choice that is updated as the network grows.
+
+```{r centrality-features}
+alpha <- 0.5   # attenuation factor; safe for moderate in-degree networks
+               # adjust downward if convergence warnings appear
+
+# Pre-sort nodes by their time-since-origin descending:
+# processing newest → oldest lets us use already-computed values of
+# newer nodes when updating older nodes' Katz scores (since newer nodes
+# cite older ones, citers are always processed before citees).
+node_time_num <- setNames(
+  as.numeric(nodes_clean$node_date - origin),
+  nodes_clean$node_id
+)
+nodes_sorted_desc <- names(sort(node_time_num, decreasing = TRUE))
+
+# Build per-receiver lookup of (citer, citation_time) pairs
+citer_lookup <- citations %>%
+  group_by(receiver) %>%
+  summarise(
+    citers      = list(unique(sender)),
+    citer_times = list(unique(time)),
+    .groups     = "drop"
+  )
+citer_of   <- setNames(citer_lookup$citers,      citer_lookup$receiver)
+ctime_of   <- setNames(citer_lookup$citer_times, citer_lookup$receiver)
+
+# Unique event times at which we need Katz values
+unique_event_times <- sort(unique(cc$time))
+
+cat("Computing Katz centrality at", length(unique_event_times),
+    "unique event times ...\n")
+
+katz_store <- vector("list", length(unique_event_times))
+names(katz_store) <- as.character(unique_event_times)
+
+for (t in unique_event_times) {
+
+  # Nodes that existed strictly before t
+  eligible <- nodes_sorted_desc[node_time_num[nodes_sorted_desc] < t]
+
+  katz <- setNames(rep(1.0, length(eligible)), eligible)
+
+  for (v in eligible) {
+    if (v %in% names(citer_of)) {
+      ct    <- ctime_of[[v]]
+      cu    <- citer_of[[v]]
+      valid <- cu[ct < t & cu %in% eligible]   # citers that existed & fired before t
+      if (length(valid) > 0L)
+        katz[v] <- 1.0 + alpha * sum(katz[valid])
+    }
+  }
+
+  katz_store[[as.character(t)]] <- katz
+}
+
+cat("Done.\n")
+
+# Map to each row of cc
+receiver_katz <- vapply(seq_len(nrow(cc)), function(i) {
+  t_key <- as.character(cc$time[i])
+  rv    <- cc$receiver[i]
+  kz    <- katz_store[[t_key]]
+  if (rv %in% names(kz)) kz[[rv]] else 1.0   # fallback: baseline for new nodes
+}, numeric(1))
+
+cc_centrality <- cc %>%
+  mutate(receiver_katz = receiver_katz)
+
+cat("\nKatz centrality summary (all rows):\n")
+print(summary(cc_centrality$receiver_katz))
+cat("\nKatz centrality summary (cases only):\n")
+print(summary(cc_centrality$receiver_katz[cc_centrality$event == 1L]))
+```
+
+---
+
+## 13 · Fit the first REM
+
+A conditional logistic regression within each matched stratum using only
+`receiver_indegree` from the endogenous feature set. Sections 9–12 have built
+the full covariate set; extensions to richer specifications follow in
+subsequent notebooks.
+
+```{r fit-rem}
+fit <- amorem::rem(
+  event ~ receiver_indegree,
+  data    = cc_endog,
+  method  = "clogit",
+  stratum = "stratum"
+)
+
+print(summary(fit))
+
+cat("\nCoefficient:         ", coef(fit), "\n")
+cat("Odds ratio exp(β):   ", exp(coef(fit)), "\n")
+```
+
+---
+
+## 14 · Save outputs
+
+Write the case-control dataset, all four feature tables, and the fitted model
+to the same directory as the input workbook.
+
+```{r save-outputs}
+out_dir <- dirname(file_path)
+
+write.csv(cc,             file.path(out_dir, "amorem_case_control.csv"),              row.names = FALSE)
+write.csv(cc_endog,       file.path(out_dir, "amorem_features_endogenous.csv"),       row.names = FALSE)
+write.csv(cc_exog,        file.path(out_dir, "amorem_features_exogenous.csv"),        row.names = FALSE)
+write.csv(cc_multiplex,   file.path(out_dir, "amorem_features_multiplex.csv"),        row.names = FALSE)
+write.csv(cc_centrality,  file.path(out_dir, "amorem_features_centrality.csv"),       row.names = FALSE)
+saveRDS(fit,              file.path(out_dir, "amorem_first_fit.rds"))
+
+cat("Saved to", out_dir, ":\n")
+cat("  amorem_case_control.csv\n")
+cat("  amorem_features_endogenous.csv\n")
+cat("  amorem_features_exogenous.csv\n")
+cat("  amorem_features_multiplex.csv\n")
+cat("  amorem_features_centrality.csv\n")
+cat("  amorem_first_fit.rds\n")
+```
