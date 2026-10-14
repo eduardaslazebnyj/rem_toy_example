@@ -1,0 +1,121 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r setup}
+library(readxl)
+library(dplyr)
+library(survival)
+library(amorem)
+```
+
+In RStudio, the grey area becomes an R code chunk. Click the little green ▶ button in the top-right corner of the chunk.
+
+If it runs without red errors, everything is installed correctly.
+
+You can also create a new chunk with:
+
+**Ctrl + Alt + I**
+---
+
+### 2. Load your Excel file
+
+Create another chunk:
+
+```{r}
+file_path <- file.choose()
+
+nodes <- read_excel(file_path, sheet = "node_table")
+events_raw <- read_excel(file_path, sheet = "event_table")
+```
+
+
+
+Run it.
+
+A Windows file picker should appear. Select your:
+
+`rem_stuff.xlsx`
+
+```{r}
+head(nodes)
+head(events_raw)
+
+nrow(nodes)
+nrow(events_raw)
+
+```
+
+
+Ok time for some modelling:
+
+```{r}
+citations <- events_raw %>%
+  filter(edge_type == "citation") %>%
+  transmute(
+    sender = as.character(source),
+    receiver = as.character(target),
+    time = as.numeric(as.Date(date))
+  ) %>%
+  arrange(time)
+```
+
+```{r}
+head(citations)
+nrow(citations)
+```
+```{r}
+nodes_clean <- nodes %>%
+  mutate(
+    node_id = as.character(node_id),
+    node_date = as.Date(date)
+  )
+nrow(nodes_clean)
+head(nodes_clean)
+```
+
+
+```{r}
+citations <- events_raw %>%
+  filter(edge_type == "citation") %>%
+  transmute(
+    sender = as.character(source),
+    receiver = as.character(target),
+    event_date = as.Date(date)
+  ) %>%
+  filter(
+    sender %in% nodes_clean$node_id,
+    receiver %in% nodes_clean$node_id
+  ) %>%
+  distinct(sender, receiver, event_date) %>%
+  arrange(event_date)
+
+nrow(citations)
+head(citations)
+```
+
+```{r}
+origin <- min(nodes_clean$node_date, na.rm = TRUE)
+
+citations <- citations %>%
+  mutate(
+    time = as.numeric(event_date - origin),
+    stratum = row_number()
+  )
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
