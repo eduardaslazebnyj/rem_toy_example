@@ -1,0 +1,11 @@
+"role","period","period_choice_sets","candidate_rows","selected_rows","alternative_rows","choice_sets_with_role"
+"role_cjeu_appeals_gc","pre",6089,916,138,778,833
+"role_gc_appeals_ec_not_appealed_by_cjeu","pre",6089,3762,791,2971,2783
+"role_gc_appeals_ec_and_appealed_by_cjeu","pre",6089,860,196,664,791
+"role_gc_appealed_by_cjeu_no_ec_appeal","pre",6089,137,3,134,136
+"role_ec_appealed_to_gc","pre",6089,1654,374,1280,1460
+"role_cjeu_appeals_gc","post",2215,692,189,503,610
+"role_gc_appeals_ec_not_appealed_by_cjeu","post",2215,2125,393,1732,1433
+"role_gc_appeals_ec_and_appealed_by_cjeu","post",2215,628,107,521,558
+"role_gc_appealed_by_cjeu_no_ec_appeal","post",2215,140,8,132,136
+"role_ec_appealed_to_gc","post",2215,1437,518,919,1112
