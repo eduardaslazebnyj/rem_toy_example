@@ -1,0 +1,3490 @@
+---
+title: "AMOREM — Toy Dataset v20"
+output: html_notebook
+---
+
+Relational event analysis on the fixed Possibility 1 design (five controls per event).
+AMOREM constructs the features; ordinary fits use stratified `mgcv::gam()` with `cox.ph()`.
+Mixed fits use mgcv for small designs or sparse `coxme` for larger receiver sets (see Section 14).
+The artificial survival time is constant within the Cox model; calendar time is the actual event date.
+The original input workbook (`node_table`, `event_table`) is the only required data input.
+Set `AMOREM_INPUT_XLSX` or select the workbook interactively. Run all chunks in a fresh R session.
+Auto/coxme mode requires the additional CRAN package `coxme`; install it before running.
+Figures and LaTeX effect tables are generated from current results in the output directory.
+Outputs are written to `amorem_v20_outputs` next to the source workbook, replacing same-named outputs.
+
+### v20 changelog
+
+- Preserve v19 Possibility 1, seed 42, five controls per event, historical feature construction,
+  and non-policy individual linear, log, smooth and calendar-time-varying screens.
+- No policy main effect or policy interactions; retain individual non-policy time-varying models.
+- Four recencies use a fixed bounded transform, 1 - exp(-days/5000); absent history maps to 1.
+  No separate recency existence indicators in estimation. Preserve age in years and log1p(age).
+- Document historical PageRank and HITS authority, their normalisations, theoretical and empirical
+  ranges; include log degrees, HITS authority and log PageRank in F0.
+- Centrality: retain C0–C3, residual variance conditional on degrees; calculate pooled, within,
+  between and event-only Pearson matrices, distributions and scatterplot matrices.
+- Replace old joint sequence with F0, F1, J1, J2, J3. F0 includes R/S; F1 adds a shared receiver
+  Gaussian random intercept; J1 adds procedural main effects; J2 adds institutional/procedural
+  interactions; J3 interacts every J2 fixed-effect term with candidate event type. No joint splines
+  or calendar-time-varying effects. Receiver random intercept retained in F1 and J1–J3.
+- Audit structural zeros, within-choice constants, exact aliases and separation. Preserve an
+  independent nested basis; never report omitted effects as estimated zero.
+- Quantify effects with mean absolute deviation of each actual, original-scale design column
+  times its fitted linear coefficient; rank by absolute magnitude and retain signs. Export
+  coefficient-level p-values, fixed-effect covariance, receiver variance, audits, and five tables.
+- Keep original dashboard sheet order and individual TV exports; append effect-size and random-effect
+  sheets. All fits and outputs are generated from the input workbook, not imported from older runs.
+
+## 0 · Setup
+
+```{r setup}
+knitr::opts_chunk$set(cache = FALSE)
+required_packages <- c("readxl", "dplyr", "survival", "amorem", "openxlsx", "igraph", "mgcv", "lpSolve")
+if (tolower(Sys.getenv("AMOREM_RE_BACKEND","auto")) != "mgcv") required_packages <- c(required_packages,"coxme")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    paste0(
+      "Missing package(s): ", paste(missing_packages, collapse = ", "), "\n",
+      "Install the missing package(s), then rerun the script."
+    )
+  )
+}
+
+library(readxl)
+library(dplyr)
+library(survival)
+library(amorem)
+library(igraph)
+library(mgcv)
+
+
+cat("amorem version:", as.character(packageVersion("amorem")), "\n")
+
+# v18.1: construct lower-order models explicitly. R rejects formula power ^1.
+# For a two-way interaction, retain the two main effects; for a three-way
+# interaction, retain all three main effects and all three pairwise effects.
+interaction_reduced_rhs <- function(vars) {
+  stopifnot(length(vars) >= 2L, !anyNA(vars), !anyDuplicated(vars))
+  lower_terms <- unlist(lapply(seq_len(length(vars) - 1L), function(order) {
+    combn(vars, order, FUN = function(v) paste(v, collapse = ":"))
+  }), use.names = FALSE)
+  paste(lower_terms, collapse = " + ")
+}
+# Fail fast, before expensive feature construction, if formula generation is wrong.
+for (vars in list(c("R", "I"), c("E", "R", "I"))) {
+  full <- terms(as.formula(paste("~", paste(vars, collapse = " * "))))
+  reduced <- terms(as.formula(paste("~", interaction_reduced_rhs(vars))))
+  full_terms <- attr(full, "term.labels")
+  reduced_terms <- attr(reduced, "term.labels")
+  stopifnot(length(reduced_terms) == 2^length(vars) - 2L,
+    all(reduced_terms %in% full_terms),
+    identical(setdiff(full_terms, reduced_terms), paste(vars, collapse = ":")))
+}
+cat("Interaction formula smoke tests passed.\n")
+
+```
+
+## 1 · Load data
+
+```{r load-data}
+file_path <- Sys.getenv("AMOREM_INPUT_XLSX")
+if (!nzchar(file_path)) {
+  if (!interactive()) stop("Set AMOREM_INPUT_XLSX to the input Excel workbook.")
+  cat("Choose the Excel file containing node_table and event_table.\n")
+  file_path <- file.choose()
+}
+file_path <- normalizePath(file_path, mustWork = TRUE)
+cat("Selected file:", file_path, "\n")
+
+nodes_raw  <- read_excel(file_path, sheet = "node_table")
+events_raw <- read_excel(file_path, sheet = "event_table")
+```
+
+## 2 · Column validation
+
+```{r validate-columns}
+required_node_cols  <- c("node_id", "date")
+required_event_cols <- c("source", "target", "edge_type", "date")
+
+missing_node_cols  <- setdiff(required_node_cols,  names(nodes_raw))
+missing_event_cols <- setdiff(required_event_cols, names(events_raw))
+
+if (length(missing_node_cols) > 0)
+  stop("node_table is missing: ", paste(missing_node_cols, collapse = ", "))
+
+if (length(missing_event_cols) > 0)
+  stop("event_table is missing: ", paste(missing_event_cols, collapse = ", "))
+
+cat("Column checks passed.\n")
+```
+
+## 3 · Date parsing helper
+
+```{r date-helper}
+to_date <- function(x) {
+  if (inherits(x, "Date"))   return(x)
+  if (inherits(x, "POSIXt")) return(as.Date(x))
+
+  if (is.numeric(x))
+    return(as.Date(x, origin = "1899-12-30"))
+
+  x   <- trimws(as.character(x))
+  out <- as.Date(rep(NA_character_, length(x)))
+
+  for (fmt in c("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y")) {
+    missing <- is.na(out) & !is.na(x) & nzchar(x)
+    if (!any(missing)) break
+    out[missing] <- as.Date(x[missing], format = fmt)
+  }
+  out
+}
+```
+
+## 4 · Clean node table
+
+```{r clean-nodes}
+nodes_clean <- nodes_raw %>%
+  mutate(
+    node_id   = trimws(as.character(node_id)),
+    node_date = to_date(date)
+  ) %>%
+  filter(!is.na(node_id), node_id != "", !is.na(node_date)) %>%
+  distinct(node_id, .keep_all = TRUE)
+
+if ("in_final_commission" %in% names(nodes_clean)) {
+  include_flag <- tolower(trimws(as.character(nodes_clean$in_final_commission)))
+  nodes_clean  <- nodes_clean[include_flag %in% c("true", "1", "yes"), , drop = FALSE]
+  cat("Using in_final_commission == TRUE to define the node universe.\n")
+}
+
+if (nrow(nodes_clean) == 0)
+  stop("No usable nodes remain after cleaning.")
+
+cat("Usable nodes:", nrow(nodes_clean), "\n")
+if ("node_type" %in% names(nodes_clean))
+  print(table(nodes_clean$node_type, useNA = "ifany"))
+```
+
+## 5 · Build unified event sequence (citations + appeals)
+
+```{r filter-events}
+inst_level    <- c("EC" = 1L, "GC" = 2L, "CJEU" = 3L)
+node_type_vec <- setNames(nodes_clean$node_type, nodes_clean$node_id)
+
+receiver_dates <- nodes_clean %>%
+  select(receiver = node_id, receiver_date = node_date)
+
+# ---- 5a. Citation events -----------------------------------------------
+citations <- events_raw %>%
+  transmute(
+    sender     = trimws(as.character(source)),
+    receiver   = trimws(as.character(target)),
+    edge_type  = tolower(trimws(as.character(edge_type))),
+    event_date = to_date(date)
+  ) %>%
+  filter(edge_type == "citation") %>%
+  filter(
+    !is.na(sender), sender != "",
+    !is.na(receiver), receiver != "",
+    !is.na(event_date),
+    sender   %in% nodes_clean$node_id,
+    receiver %in% nodes_clean$node_id
+  ) %>%
+  distinct(sender, receiver, event_date) %>%
+  left_join(receiver_dates, by = "receiver") %>%
+  { n_before_cit <<- nrow(.); . } %>%
+  filter(receiver_date < event_date) %>%
+  select(-receiver_date) %>%
+  arrange(event_date, sender, receiver) %>%
+  mutate(status = "citation")
+
+cat("Citation rows before temporal check:", n_before_cit, "\n")
+cat("Citation rows used in model:        ", nrow(citations), "\n")
+cat("Dropped (temporal check):           ", n_before_cit - nrow(citations), "\n\n")
+
+# ---- 5b. Appeal events (hierarchy-filtered) ----------------------------
+appeals_events <- events_raw %>%
+  transmute(
+    sender     = trimws(as.character(source)),
+    receiver   = trimws(as.character(target)),
+    edge_type  = tolower(trimws(as.character(edge_type))),
+    event_date = to_date(date)
+  ) %>%
+  filter(edge_type == "appeal") %>%
+  filter(
+    !is.na(sender), sender != "",
+    !is.na(receiver), receiver != "",
+    !is.na(event_date),
+    sender   %in% nodes_clean$node_id,
+    receiver %in% nodes_clean$node_id
+  ) %>%
+  distinct(sender, receiver, event_date) %>%
+  left_join(receiver_dates, by = "receiver") %>%
+  { n_before_app <<- nrow(.); . } %>%
+  filter(receiver_date < event_date) %>%
+  select(-receiver_date) %>%
+  mutate(
+    sender_level   = inst_level[node_type_vec[sender]],
+    receiver_level = inst_level[node_type_vec[receiver]]
+  ) %>%
+  filter(
+    !is.na(sender_level), !is.na(receiver_level),
+    sender_level > receiver_level
+  ) %>%
+  select(-sender_level, -receiver_level) %>%
+  arrange(event_date, sender, receiver) %>%
+  mutate(status = "appeal")
+
+n_dropped_hierarchy <- n_before_app - nrow(appeals_events)
+cat("Appeal rows before temporal + hierarchy check:", n_before_app, "\n")
+cat("Appeal rows used in model:                    ", nrow(appeals_events), "\n")
+cat("Dropped (temporal or hierarchy violation):    ", n_dropped_hierarchy, "\n\n")
+
+if ("node_type" %in% names(nodes_clean)) {
+  cat("Appeal senders by institution:\n")
+  print(table(node_type_vec[appeals_events$sender], dnn = "sender_type"))
+  cat("Appeal receivers by institution:\n")
+  print(table(node_type_vec[appeals_events$receiver], dnn = "receiver_type"))
+}
+
+# ---- 5c. Unified event sequence ----------------------------------------
+events <- bind_rows(citations, appeals_events) %>%
+  arrange(event_date, sender, receiver)
+
+cat("\nUnified event sequence:\n")
+cat("  Total events:  ", nrow(events), "\n")
+cat("  Citations:     ", sum(events$status == "citation"), "\n")
+cat("  Appeals:       ", sum(events$status == "appeal"), "\n")
+
+if (nrow(events) == 0)
+  stop("No events remain after cleaning.")
+```
+
+## 6 · Create REM time variable
+
+```{r rem-time}
+origin <- min(nodes_clean$node_date, na.rm = TRUE)
+
+events <- events %>%
+  mutate(
+    time     = as.numeric(event_date - origin),
+    event_id = row_number()
+  )
+
+citations      <- events %>% filter(status == "citation")
+appeals_events <- events %>% filter(status == "appeal")
+
+cat("Time origin:", format(origin), "\n")
+cat("Time range:", min(events$time), "to", max(events$time), "days\n")
+cat("Events assigned IDs:", nrow(events),
+    "(", sum(events$status == "citation"), "citation +",
+    sum(events$status == "appeal"), "appeal )\n")
+```
+
+## 7 · Generate non-events for each event (Possibility 1)
+
+**Possibility 1 risk set design.** For each observed event, a set of
+**non-events** is generated by drawing from the combined pool of candidates
+available at that moment in time.
+
+**Citation-type non-events** `(sender, r, "citation")` must satisfy:
+
+1. *r* existed strictly before *t*.
+2. *r* is not the sender.
+3. `(sender, r, "citation")` has not yet occurred — i.e. *r* was not already
+   cited by this sender at any earlier time, and is not a co-batch citation
+   target (another receiver cited in the same publication event at *t*).
+
+**Appeal-type non-events** `(sender, r, "appeal")` must additionally satisfy:
+
+4. The sender's institution is strictly above *r*'s institution in the
+   hierarchy **CJEU > GC > EC**.
+5. `(sender, r, "appeal")` has not yet occurred.
+
+Non-events are drawn uniformly from the union of both pools (up to *k = 5*
+per event). The `status` column on each row records whether the candidate
+is a citation- or appeal-type non-event.
+
+```{r generate-nonevents}
+k <- 5L
+
+node_dates_vec <- setNames(nodes_clean$node_date, nodes_clean$node_id)
+
+# ---- Pre-index co-batch targets per (sender, event_date) ----
+actual_targets <- events %>%
+  group_by(sender, event_date) %>%
+  summarise(targets_now = list(unique(receiver)), .groups = "drop")
+
+# ---- Pre-index all prior citation edges per sender --------------------
+prior_cit_df <- citations %>%
+  select(sender, receiver, time)
+prior_cit_by_sender <- prior_cit_df %>%
+  group_by(sender) %>%
+  summarise(r = list(receiver), t = list(time), .groups = "drop")
+prior_cit_lookup <- setNames(
+  lapply(seq_len(nrow(prior_cit_by_sender)), function(i)
+    list(r = prior_cit_by_sender$r[[i]], t = prior_cit_by_sender$t[[i]])),
+  prior_cit_by_sender$sender
+)
+
+# ---- Pre-index all prior appeal edges per sender ---------------------
+prior_app_df <- appeals_events %>%
+  select(sender, receiver, time)
+prior_app_by_sender <- prior_app_df %>%
+  group_by(sender) %>%
+  summarise(r = list(receiver), t = list(time), .groups = "drop")
+prior_app_lookup <- setNames(
+  lapply(seq_len(nrow(prior_app_by_sender)), function(i)
+    list(r = prior_app_by_sender$r[[i]], t = prior_app_by_sender$t[[i]])),
+  prior_app_by_sender$sender
+)
+
+all_node_ids <- nodes_clean$node_id
+
+sampling_data <- events %>%
+  left_join(actual_targets, by = c("sender", "event_date"))
+
+set.seed(42)
+
+non_events_list <- lapply(seq_len(nrow(sampling_data)), function(i) {
+  e              <- sampling_data[i, ]
+  sender_level_i <- inst_level[node_type_vec[e$sender]]
+
+  eligible <- all_node_ids[node_dates_vec[all_node_ids] < e$event_date]
+
+  # ---- Citation-type candidates ----
+  cit_pool <- setdiff(eligible, e$sender)
+  cit_pool <- setdiff(cit_pool, e$targets_now[[1]])
+
+  if (e$sender %in% names(prior_cit_lookup)) {
+    pl   <- prior_cit_lookup[[e$sender]]
+    prev <- pl$r[pl$t < e$time]
+    cit_pool <- setdiff(cit_pool, prev)
+  }
+
+  # ---- Appeal-type candidates (hierarchy constraint) ----
+  app_pool <- character(0)
+  if (!is.na(sender_level_i) && sender_level_i > 1L) {
+    app_pool <- eligible[
+      !is.na(inst_level[node_type_vec[eligible]]) &
+      inst_level[node_type_vec[eligible]] < sender_level_i
+    ]
+    app_pool <- setdiff(app_pool, e$sender)
+    app_pool <- setdiff(app_pool, e$targets_now[[1]])
+
+    if (e$sender %in% names(prior_app_lookup)) {
+      pl   <- prior_app_lookup[[e$sender]]
+      prev <- pl$r[pl$t < e$time]
+      app_pool <- setdiff(app_pool, prev)
+    }
+  }
+
+  # ---- Combined pool ----
+  pool_df <- rbind(
+    if (length(cit_pool) > 0L)
+      data.frame(receiver = cit_pool, status = "citation",
+                 stringsAsFactors = FALSE)
+    else
+      data.frame(receiver = character(0), status = character(0),
+                 stringsAsFactors = FALSE),
+    if (length(app_pool) > 0L)
+      data.frame(receiver = app_pool, status = "appeal",
+                 stringsAsFactors = FALSE)
+    else
+      data.frame(receiver = character(0), status = character(0),
+                 stringsAsFactors = FALSE)
+  )
+
+  if (nrow(pool_df) == 0L) return(NULL)
+
+  idx     <- sample(nrow(pool_df), min(k, nrow(pool_df)), replace = FALSE)
+  sampled <- pool_df[idx, , drop = FALSE]
+
+  data.frame(
+    event_id = e$event_id,
+    event    = 0L,
+    sender   = e$sender,
+    receiver = sampled$receiver,
+    time     = e$time,
+    status   = sampled$status,
+    stringsAsFactors = FALSE
+  )
+})
+
+non_events <- bind_rows(non_events_list)
+
+if (nrow(non_events) == 0)
+  stop("No valid non-events could be generated from the risk sets.")
+
+valid_event_ids <- unique(non_events$event_id)
+
+observed_events <- events %>%
+  filter(event_id %in% valid_event_ids) %>%
+  transmute(event_id, event = 1L, sender, receiver, time, status)
+
+cc <- bind_rows(observed_events, non_events) %>%
+  arrange(time, event_id, desc(event))
+
+cat("Observed events:                   ", nrow(observed_events), "\n")
+cat("  Citation events:                 ", sum(observed_events$status == "citation"), "\n")
+cat("  Appeal events:                   ", sum(observed_events$status == "appeal"),   "\n")
+cat("Events dropped (empty pool):       ", nrow(events) - nrow(observed_events), "\n")
+cat("Total non-event rows:              ", nrow(non_events), "\n")
+cat("  Citation-type non-events:        ", sum(non_events$status == "citation"), "\n")
+cat("  Appeal-type non-events:          ", sum(non_events$status == "appeal"),   "\n")
+cat("Events with non-events generated:  ", n_distinct(cc$event_id), "\n")
+```
+
+### Non-event count distribution
+
+```{r nonevent-distribution}
+nonevent_counts <- non_events %>%
+  group_by(event_id) %>%
+  summarise(n_nonevents = n(), .groups = "drop")
+
+cat("Non-events per event:\n")
+print(table(nonevent_counts$n_nonevents, dnn = "n_nonevents"))
+cat(sprintf("Events with fewer than k=%d non-events: %.1f%%\n",
+            k, mean(nonevent_counts$n_nonevents < k) * 100))
+```
+
+## 8 · Sanity check
+
+```{r sanity-check}
+event_check <- cc %>%
+  group_by(event_id) %>%
+  summarise(
+    n_observed  = sum(event == 1L),
+    n_nonevents = sum(event == 0L),
+    .groups     = "drop"
+  )
+
+bad <- event_check %>% filter(n_observed != 1L | n_nonevents < 1L)
+
+if (nrow(bad) > 0)
+  stop("Event/non-event construction failed: ", nrow(bad),
+       " events violate the 1 observed event / >=1 non-event rule.")
+
+cat("Sanity check passed: all events have 1 observed event row and >= 1 non-event rows.\n")
+```
+
+---
+
+## 9 · Endogenous features
+
+```{r endogenous-features}
+history <- events %>%
+  filter(status == "citation") %>%
+  select(sender, receiver, time)
+
+cc_endog <- amorem::endogenous_features(
+  cc,
+  stats       = "receiver_indegree",
+  history_log = history
+)
+
+# Retain the v6 count for comparison, then recompute history using calendar dates.
+v6_indegree <- cc_endog$receiver_indegree
+stopifnot(nrow(cc_endog) == nrow(cc),
+          all(cc_endog$receiver == cc$receiver),
+          all(cc_endog$time == cc$time))
+prior_in_by_receiver <- split(history$time, history$receiver)
+prior_in <- lapply(seq_len(nrow(cc_endog)), function(i) {
+  times <- prior_in_by_receiver[[as.character(cc_endog$receiver[i])]]
+  times[times < cc_endog$time[i]]
+})
+cc_endog$receiver_indegree <- lengths(prior_in)
+
+indegree_audit <- data.frame(
+  event_id = cc$event_id, receiver = cc$receiver, status = cc$status,
+  selected = cc$event, focal_date = as.Date(origin) + cc$time,
+  v6_indegree = v6_indegree, v7_indegree = cc_endog$receiver_indegree,
+  v6_ever_cited = as.integer(v6_indegree > 0),
+  v7_ever_cited = as.integer(cc_endog$receiver_indegree > 0)
+)
+indegree_audit <- indegree_audit %>% filter(
+  is.na(v6_indegree) | v6_indegree != v7_indegree
+)
+
+# Strictly historical outdegree: only edges that existed before the focal time.
+# Full-network outdegree would leak later citations into earlier choice sets.
+prior_out_by_sender <- split(history$time, history$sender)
+cc_endog$receiver_outdegree <- vapply(seq_len(nrow(cc_endog)), function(i) {
+  times <- prior_out_by_sender[[as.character(cc_endog$receiver[i])]]
+  if (is.null(times)) return(0L)
+  as.integer(sum(times < cc_endog$time[i]))
+}, integer(1))
+
+window_days <- 5 * 365.25
+
+time_since_last <- vapply(seq_along(prior_in), function(i) {
+  if (!length(prior_in[[i]])) return(NA_real_)
+  cc_endog$time[i] - max(prior_in[[i]])
+}, numeric(1))
+recent_5y <- vapply(seq_along(prior_in), function(i) {
+  sum(prior_in[[i]] >= cc_endog$time[i] - window_days)
+}, integer(1))
+stopifnot(all((cc_endog$receiver_indegree > 0L) == !is.na(time_since_last)))
+cat("Rows with a revised indegree:", nrow(indegree_audit), "\n")
+cat("Rows with a revised ever-cited flag:",
+    sum(indegree_audit$v6_ever_cited != indegree_audit$v7_ever_cited, na.rm = TRUE),
+    "\n")
+cat("v6 cited-history discrepancies on this run:",
+    sum(is.na(v6_indegree) | (v6_indegree > 0L) != !is.na(time_since_last)),
+    "\n")
+rm(prior_in)
+
+cc_endog <- cc_endog %>%
+  mutate(
+    receiver_ever_cited        = as.integer(receiver_indegree > 0),
+    last_cited_days   = time_since_last,
+    recent_citations_5y        = recent_5y,
+    receiver_indegree_log      = log1p(receiver_indegree),
+    receiver_outdegree_log     = log1p(receiver_outdegree)
+  )
+
+cat("Endogenous feature summary:\n")
+print(summary(cc_endog[, c("receiver_indegree", "receiver_indegree_log",
+                            "receiver_outdegree", "receiver_outdegree_log",
+                            "receiver_ever_cited",
+                            "last_cited_days", "recent_citations_5y")]))
+cat("Never-cited candidate rows:",
+    sum(cc_endog$receiver_ever_cited == 0L), "\n")
+cat("NAs in last_cited_days (expected for never-cited receivers):",
+    sum(is.na(cc_endog$last_cited_days)), "\n")
+```
+
+---
+
+## 10 · Exogenous features
+
+```{r exogenous-features}
+if (!"node_type" %in% names(nodes_clean))
+  stop("node_table has no 'node_type' column — institution features unavailable.")
+
+node_attrs <- nodes_clean %>%
+  select(node_id, node_type, node_date)
+
+cc_exog <- cc %>%
+  left_join(node_attrs %>% rename(receiver = node_id,
+                                  receiver_type = node_type,
+                                  receiver_date = node_date),
+            by = "receiver") %>%
+  left_join(node_attrs %>% rename(sender = node_id,
+                                  sender_type = node_type),
+            by = "sender") %>%
+  mutate(
+    receiver_age_years = as.numeric(as.Date(origin) + time - receiver_date) / 365.25,
+    receiver_age_log   = log1p(pmax(receiver_age_years, 0)),
+    receiver_is_gc   = as.integer(receiver_type == "GC"),
+    receiver_is_cjeu = as.integer(receiver_type == "CJEU"),
+    same_institution = as.integer(sender_type == receiver_type),
+    institution_pair = paste(sender_type, receiver_type, sep = "_to_")
+  ) %>%
+  select(-receiver_date)
+
+cat("Exogenous feature summary:\n")
+print(summary(cc_exog[, c("receiver_age_log",
+                           "receiver_is_gc", "receiver_is_cjeu",
+                           "same_institution")]))
+cat("\nInstitution pair distribution (observed events only):\n")
+print(table(cc_exog$institution_pair[cc_exog$event == 1L]))
+```
+
+---
+
+## 11 · Procedural features
+
+Appeal edges run from the judgment deciding the appeal to the decision under
+appeal. Only edges dated strictly before the focal event count. For
+CJEU → GC → EC, the EC decision has been appealed in a chain and the CJEU
+judgment appeals in a chain. Rows with both direct routes are flagged for audit.
+These rows retain their own explicit factor levels instead of being excluded
+or assigned to a single-route or no-appeal reference category. The input links
+are retained for review.
+
+```{r procedural-features}
+appeals_raw <- events_raw %>%
+  transmute(
+    appeal_source = trimws(as.character(source)),
+    appeal_target = trimws(as.character(target)),
+    edge_type     = tolower(trimws(as.character(edge_type))),
+    appeal_date   = to_date(date)
+  ) %>%
+  filter(
+    edge_type == "appeal",
+    !is.na(appeal_source), appeal_source != "",
+    !is.na(appeal_target), appeal_target != "",
+    !is.na(appeal_date),
+    appeal_source %in% nodes_clean$node_id,
+    appeal_target %in% nodes_clean$node_id
+  ) %>%
+  mutate(appeal_time = as.numeric(appeal_date - origin))
+
+cat("Appeal edges available:", nrow(appeals_raw), "\n")
+if ("node_type" %in% names(nodes_clean)) {
+  appealer_types <- appeals_raw %>%
+    left_join(nodes_clean %>% select(node_id, node_type),
+              by = c("appeal_source" = "node_id"))
+  cat("Appeals by source institution:\n")
+  print(table(appealer_types$node_type, useNA = "ifany"))
+}
+
+sources_by_target <- split(
+  appeals_raw[, c("appeal_source", "appeal_time")],
+  appeals_raw$appeal_target
+)
+targets_by_source <- split(
+  appeals_raw[, c("appeal_target", "appeal_time")],
+  appeals_raw$appeal_source
+)
+
+proc_feats <- vapply(seq_len(nrow(cc)), function(i) {
+  r <- cc$receiver[i]
+  t <- cc$time[i]
+  incoming <- sources_by_target[[r]]
+  outgoing <- targets_by_source[[r]]
+  appealers <- unique(incoming$appeal_source[incoming$appeal_time < t])
+  targets <- unique(outgoing$appeal_target[outgoing$appeal_time < t])
+  in_types <- node_type_vec[appealers]
+  out_types <- node_type_vec[targets]
+  c(
+    as.integer(length(appealers) > 0L),
+    as.integer(any(vapply(appealers, function(a) {
+      any(sources_by_target[[a]]$appeal_time < t)
+    }, logical(1)))),
+    as.integer(length(targets) > 0L),
+    as.integer(any(vapply(targets, function(a) {
+      any(targets_by_source[[a]]$appeal_time < t)
+    }, logical(1)))),
+    as.integer(any(in_types == "GC", na.rm = TRUE)),
+    as.integer(any(in_types == "CJEU", na.rm = TRUE)),
+    as.integer(any(out_types == "EC", na.rm = TRUE)),
+    as.integer(any(out_types == "GC", na.rm = TRUE)),
+    length(appealers),
+    length(targets)
+  )
+}, integer(10))
+
+receiver_institution <- unname(node_type_vec[cc$receiver])
+gc_in <- proc_feats[5, ] == 1L
+cjeu_in <- proc_feats[6, ] == 1L
+ec_out <- proc_feats[7, ] == 1L
+gc_out <- proc_feats[8, ] == 1L
+# Retain the detailed v10 role coding, including the dual-route audit levels.
+proc_role_details <- case_when(
+  receiver_institution == "EC" & gc_in & cjeu_in ~ "ec_dual_route_audit",
+  receiver_institution == "EC" & gc_in ~ "ec_appealed_to_gc",
+  receiver_institution == "EC" & cjeu_in ~ "ec_appealed_to_cjeu",
+  receiver_institution == "EC" ~ "ec_not_appealed",
+  receiver_institution == "GC" & ec_out & cjeu_in ~ "gc_appeals_ec_and_appealed_by_cjeu",
+  receiver_institution == "GC" & ec_out ~ "gc_appeals_ec_not_appealed_by_cjeu",
+  receiver_institution == "GC" & cjeu_in ~ "gc_appealed_by_cjeu_no_ec_appeal",
+  receiver_institution == "GC" ~ "gc_no_appeal_not_appealed_by_cjeu",
+  receiver_institution == "CJEU" & gc_out & ec_out ~ "cjeu_dual_route_audit",
+  receiver_institution == "CJEU" & gc_out ~ "cjeu_appeals_gc",
+  receiver_institution == "CJEU" & ec_out ~ "cjeu_appeals_ec",
+  receiver_institution == "CJEU" ~ "cjeu_no_appeal",
+  TRUE ~ "unknown_institution"
+)
+procedural_levels <- c(
+  "ec_not_appealed", "cjeu_appeals_gc", "cjeu_appeals_ec",
+  "cjeu_no_appeal", "gc_appeals_ec_not_appealed_by_cjeu",
+  "gc_appeals_ec_and_appealed_by_cjeu", "gc_no_appeal_not_appealed_by_cjeu",
+  "gc_appealed_by_cjeu_no_ec_appeal", "ec_appealed_to_gc", "ec_appealed_to_cjeu"
+)
+audit_levels <- c("ec_dual_route_audit", "cjeu_dual_route_audit")
+stopifnot(all(proc_role_details %in% c(procedural_levels, audit_levels)))
+
+appeal_role_audit <- cc[proc_role_details %in% audit_levels,
+                        c("event_id", "event", "sender", "receiver", "time", "status")] %>%
+  mutate(audit_reason = proc_role_details[proc_role_details %in% audit_levels])
+
+cc_procedural <- cc %>%
+  mutate(
+    receiver_has_been_appealed = proc_feats[1, ],
+    receiver_appealed_in_chain = proc_feats[2, ],
+    receiver_has_appealed = proc_feats[3, ],
+    receiver_appeals_in_chain = proc_feats[4, ],
+    receiver_prior_appealer_count = proc_feats[9, ],
+    receiver_prior_appeal_target_count = proc_feats[10, ],
+    procedural_role = factor(proc_role_details, levels = c(procedural_levels, audit_levels))
+  )
+cc_procedural <- cc_procedural %>% mutate(
+  receiver_incoming_appeal_source_type = factor(
+    case_when(gc_in & cjeu_in ~ "Multiple", gc_in ~ "GC", cjeu_in ~ "CJEU", TRUE ~ "None"),
+    levels = c("None", "GC", "CJEU", "Multiple")),
+  receiver_outgoing_appeal_target_type = factor(
+    case_when(ec_out & gc_out ~ "Multiple", ec_out ~ "EC", gc_out ~ "GC", TRUE ~ "None"),
+    levels = c("None", "EC", "GC", "Multiple")),
+  appeal_history = factor(case_when(
+    receiver_has_been_appealed == 1L & receiver_has_appealed == 1L ~ "Both",
+    receiver_has_been_appealed == 1L ~ "Incoming only",
+    receiver_has_appealed == 1L ~ "Outgoing only", TRUE ~ "Neither"),
+    levels = c("Neither", "Incoming only", "Outgoing only", "Both"))
+)
+stopifnot(!anyNA(cc_procedural$procedural_role), !anyNA(cc_procedural$appeal_history))
+
+cat("Procedural role frequencies by selected status:\n")
+print(table(cc_procedural$procedural_role, cc_procedural$event))
+```
+
+---
+
+## 12 · Dynamic network centrality
+
+Receiver scores are evaluated on the directed, combined citation/appeal graph
+strictly before focal time. All documents available before that time are included
+as vertices, even isolates; an edge goes from the citing/appealing document to
+its target. Multiple historical edges are preserved. Neither the focal edge nor
+future edges enter the centrality calculation.
+
+**PageRank.** A receiver gains importance when important documents point to it,
+with the sender's score distributed among its outgoing links. Start with uniform
+mass $1/N_t$, repeatedly distribute 85% of each node's mass along its outgoing
+edges (redistribute dangling-node mass uniformly), and add 15% uniform teleportation.
+Iterate to convergence (igraph solves the stationary system). The full snapshot
+scores sum to one; each available node lies between $0.15/N_t$ and 1 (loose upper
+bound). With no edges the scores are uniform. The candidate sample need not sum
+to one. Report raw PageRank, $1000\,PR$, and $\log(1+1000\,PR)$, with general
+bounds [0,1], [0,1000], and [0,log(1001)], respectively. Network size changes,
+so the per-snapshot theoretical lower bound changes too.
+
+**HITS authority.** Initialise hub and authority scores; repeatedly update a node's
+authority by summing its incoming neighbours' hub scores, then update each hub
+by summing the authorities it points to. Equivalently, authority is a leading
+eigenvector of $A^\top A$ for the directed adjacency matrix A. Normalise each
+iteration; in the implementation scale the largest authority to one. A strong
+authority is cited by good hubs, which themselves cite good authorities. Unlike
+PageRank, authority values do not sum to one. Scores lie in [0,1]. When the graph
+has no edge, assign authority zero by convention. Use authority (not the hub score)
+as the receiver feature.
+
+Degree counts every historical edge equally. PageRank and HITS use the graph's
+recursive structure. Section 14.1 computes the empirical ranges, distributions,
+and associations of the actual estimation features.
+
+---
+
+## 12b · Transitivity features
+
+This section constructs two related families of citation-transitivity
+statistics. They are kept in their own section because they describe a
+structural mechanism of the network rather than an attribute of the receiver.
+Only **citation** edges are used to form these paths. Appeal edges are not
+counted as citation intermediaries here; mixed citation/appeal paths can be
+added separately as explicitly multiplex statistics.
+
+All historical path edges are evaluated strictly before focal event time *t*.
+The first edge leaving the focal sender is defined by the sender's **complete
+citation set in the focal document**. Citations made in the same document are
+treated as simultaneous and are therefore not artificially ordered.
+
+### Transitivity with one intermediary: s → p → r
+
+For candidate receiver *r*, an intermediary *p* contributes when:
+
+1. *p* belongs to the choice set’s other focal references; and
+2. *p* had already cited *r* strictly before event time *t*.
+
+Four representations are retained for exploratory univariate screening:
+
+- **`transitivity_bool`** — 1 if at least one valid *p* exists, otherwise 0.
+- **`transitivity_count`** — the number of valid intermediary nodes *p*.
+- **`transitivity_log_count`** — log(1 + `transitivity_count`).
+- **`transitivity_prop`** — the number of valid intermediaries divided by the
+  size of the sender's **other focal references**.
+- **`transitive_last_cited_days`** — days since the most recent historical
+  citation *p* → *r* among the valid one-intermediary paths. The lag is
+  missing when no valid path exists.
+
+For each choice set, let \(R_s(t)\) be the sender's focal citation bundle
+after removing that event's observed receiver.
+
+\[
+T^{prop}_{sr}(t)=
+\frac{\#\{p\in R_s(t):p\rightarrow r\text{ before }t\}}
+{|R_s(t)|}.
+\]
+
+Every candidate in that choice set uses the same reference list and denominator.
+An empty list gives proportion zero. `transitivity_prop_10pp = 10 *
+transitivity_prop` is also exported for regression/reporting; one unit then
+means a 10-percentage-point increase in the original proportion.
+
+### Transitivity with two intermediaries: s → p → q → r
+
+For candidate receiver *r*, a pair *(p,q)* contributes when:
+
+1. *p* belongs to the choice set’s other focal references;
+2. *p* had already cited *q* strictly before *t*; and
+3. *q* had already cited *r* strictly before *t*.
+
+Four representations are retained:
+
+- **`transitivity_twopath_bool`** — 1 if at least one valid *(p,q)* path
+  exists, otherwise 0.
+- **`transitivity_twopath_count`** — the number of valid *(p,q)* paths.
+- **`transitivity_twopath_log_count`** — log(1 +
+  `transitivity_twopath_count`).
+- **`transitivity_twopath_prop`** — the number of valid paths to candidate
+  *r* divided by all historical two-step citation paths leaving the sender's
+  other focal references.
+- **`twopath_transitive_last_cited_days`** — days since the most recent
+  historical *q* → *r* edge among eligible two-intermediary paths. The lag
+  is missing when no such path exists.
+
+Thus,
+
+\[
+T^{twopath,prop}_{sr}(t)=
+\frac{\#\{(p,q):p\in R_s(t),\ p\rightarrow q<t,\ q\rightarrow r<t\}}
+{\#\{(p,q):p\in R_s(t),\ p\rightarrow q<t\}}.
+\]
+
+Every candidate uses the same other focal references and network history.
+If the denominator is zero, the proportion is set to zero.
+`transitivity_twopath_prop_10pp = 10 * transitivity_twopath_prop` gives the
+same statistical fit on a 10-percentage-point reporting scale.
+
+```{r transitivity-features}
+# ---- Pre-index A: complete focal citation set per (sender, event_date) ----
+# The same citation set is used for every candidate receiver in the focal
+# event. This is essential for candidate-independent proportion denominators.
+cobatch_cit_lookup <- events %>%
+  filter(status == "citation") %>%
+  group_by(sender, event_date) %>%
+  summarise(cobatch_cits = list(unique(receiver)), .groups = "drop") %>%
+  mutate(key = paste(sender, as.character(event_date), sep = "__"))
+
+cobatch_cit_list <- setNames(
+  cobatch_cit_lookup$cobatch_cits,
+  cobatch_cit_lookup$key
+)
+
+# Compute one list per choice set and reuse it for every candidate.
+observed_rows <- cc[cc$event == 1L, ]
+stopifnot(!anyDuplicated(observed_rows$event_id))
+observed_bundle_keys <- paste(observed_rows$sender,
+                              as.Date(origin) + observed_rows$time, sep = "__")
+other_refs_by_event <- setNames(lapply(seq_len(nrow(observed_rows)), function(i) {
+  refs <- cobatch_cit_list[[observed_bundle_keys[i]]]
+  setdiff(as.character(refs), as.character(observed_rows$receiver[i]))
+}), as.character(observed_rows$event_id))
+stopifnot(all(as.character(cc$event_id) %in% names(other_refs_by_event)))
+
+# ---- Pre-index B: prior citers of each receiver --------------------------
+# For candidate r at time t, retrieve nodes q (or p) satisfying q -> r < t.
+cit_history_by_receiver <- split(
+  history[, c("sender", "time")],
+  history$receiver
+)
+
+# ---- Pre-index C: prior citation targets of each sender ------------------
+# For intermediary p at time t, retrieve nodes q satisfying p -> q < t.
+cit_history_by_sender <- split(
+  history[, c("receiver", "time")],
+  history$sender
+)
+
+cat("Computing transitivity features for", nrow(cc), "rows ...\n")
+
+# Returned rows, in order:
+# 1 transitivity_count
+# 2 transitivity_log_count
+# 3 transitivity_bool
+# 4 transitivity_prop
+# 5 transitivity_twopath_count
+# 6 transitivity_twopath_log_count
+# 7 transitivity_twopath_bool
+# 8 transitivity_twopath_prop
+# 9 transitive_last_cited_days
+# 10 twopath_transitive_last_cited_days
+transit_mat <- vapply(seq_len(nrow(cc)), function(i) {
+  s <- cc$sender[i]
+  r <- cc$receiver[i]
+  t <- cc$time[i]
+  cobatch <- other_refs_by_event[[as.character(cc$event_id[i])]]
+
+  # Candidate-independent denominator for the one-intermediary proportion.
+  one_denom <- length(cobatch)
+
+  # Historical citations into candidate r strictly before t. Keep edge times
+  # because they are also needed for temporal transitivity.
+  hist_into_r <- if (r %in% names(cit_history_by_receiver)) {
+    d2 <- cit_history_by_receiver[[r]]
+    d2[d2$time < t, , drop = FALSE]
+  } else data.frame(sender = character(0), time = numeric(0))
+
+  citers_r <- unique(hist_into_r$sender)
+
+  # ---- One-intermediary transitivity: s -> p -> r -----------------------
+  # p is in the focal citation set and had cited r before t.
+  valid_one <- intersect(cobatch, citers_r)
+  n_one <- length(valid_one)
+
+  trans_count     <- as.double(n_one)
+  trans_log_count <- log1p(trans_count)
+  trans_bool      <- as.double(n_one > 0L)
+  trans_prop      <- if (one_denom > 0L) trans_count / one_denom else 0.0
+
+  # Temporal one-intermediary transitivity: age in days of the freshest
+  # supporting p -> r citation. NA denotes "no path exists".
+  if (n_one > 0L) {
+    freshest_one_time <- max(hist_into_r$time[hist_into_r$sender %in% valid_one])
+    trans_recency_days <- as.double(t - freshest_one_time)
+  } else {
+    trans_recency_days <- NA_real_
+  }
+
+  # ---- Two-intermediary transitivity: s -> p -> q -> r -----------------
+  # Numerator: historical (p,q) paths for which p is in the focal citation
+  # set and q had already cited candidate r.
+  # Denominator: every historical (p,q) path leaving the focal citation set,
+  # regardless of candidate r.
+  n_two     <- 0L
+  two_denom <- 0L
+  two_last_citation_times <- numeric(0)
+
+  for (p in cobatch) {
+    hist_from_p <- if (p %in% names(cit_history_by_sender)) {
+      d3 <- cit_history_by_sender[[p]]
+      d3[d3$time < t, , drop = FALSE]
+    } else data.frame(receiver = character(0), time = numeric(0))
+
+    cited_by_p <- unique(hist_from_p$receiver)
+    two_denom <- two_denom + length(cited_by_p)
+
+    valid_q <- intersect(cited_by_p, citers_r)
+    if (length(valid_q) > 0L) {
+      n_two <- n_two + length(valid_q)
+
+      # Both edges are historical. Recency uses the q -> r edge.
+      for (q in valid_q) {
+        tqr <- max(hist_into_r$time[hist_into_r$sender == q])
+        two_last_citation_times <- c(two_last_citation_times, tqr)
+      }
+    }
+  }
+
+  trans_two_count     <- as.double(n_two)
+  trans_two_log_count <- log1p(trans_two_count)
+  trans_two_bool      <- as.double(n_two > 0L)
+  trans_two_prop      <- if (two_denom > 0L) trans_two_count / two_denom else 0.0
+
+  # Age in days of the most recent q -> r citation on an eligible path. NA means no
+  # such path exists.
+  trans_two_recency_days <- if (length(two_last_citation_times) > 0L) {
+    as.double(t - max(two_last_citation_times))
+  } else NA_real_
+
+  c(
+    trans_count,
+    trans_log_count,
+    trans_bool,
+    trans_prop,
+    trans_two_count,
+    trans_two_log_count,
+    trans_two_bool,
+    trans_two_prop,
+    trans_recency_days,
+    trans_two_recency_days
+  )
+}, numeric(10))
+
+cat("Done.\n")
+
+cc_transitivity <- cc %>%
+  mutate(
+    transitivity_count             = transit_mat[1, ],
+    transitivity_log_count         = transit_mat[2, ],
+    transitivity_bool              = transit_mat[3, ],
+    transitivity_prop              = transit_mat[4, ],
+    transitivity_twopath_count     = transit_mat[5, ],
+    transitivity_twopath_log_count = transit_mat[6, ],
+    transitivity_twopath_bool      = transit_mat[7, ],
+    transitivity_twopath_prop      = transit_mat[8, ],
+    transitive_last_cited_days      = transit_mat[9, ],
+    twopath_transitive_last_cited_days = transit_mat[10, ],
+    transitivity_prop_10pp         = 10 * transit_mat[4, ],
+    transitivity_twopath_prop_10pp = 10 * transit_mat[8, ]
+  )
+
+# ---- Diagnostics ---------------------------------------------------------
+cat("\nTransitivity with one intermediary (all rows):\n")
+print(summary(cc_transitivity[, c(
+  "transitivity_count", "transitivity_log_count",
+  "transitivity_bool", "transitivity_prop", "transitive_last_cited_days"
+)]))
+
+cat("\nTransitivity with one intermediary (observed events only):\n")
+print(summary(cc_transitivity[cc_transitivity$event == 1L, c(
+  "transitivity_count", "transitivity_log_count",
+  "transitivity_bool", "transitivity_prop", "transitive_last_cited_days"
+)]))
+
+cat("\nTransitivity with two intermediaries (all rows):\n")
+print(summary(cc_transitivity[, c(
+  "transitivity_twopath_count", "transitivity_twopath_log_count",
+  "transitivity_twopath_bool", "transitivity_twopath_prop",
+  "twopath_transitive_last_cited_days"
+)]))
+
+cat("\nTransitivity with two intermediaries (observed events only):\n")
+print(summary(cc_transitivity[cc_transitivity$event == 1L, c(
+  "transitivity_twopath_count", "transitivity_twopath_log_count",
+  "transitivity_twopath_bool", "transitivity_twopath_prop",
+  "twopath_transitive_last_cited_days"
+)]))
+
+cat("\nTransitivity count distribution (observed events):\n")
+print(table(
+  cc_transitivity$transitivity_count[cc_transitivity$event == 1L],
+  useNA = "ifany", dnn = "transitivity_count"
+))
+
+cat("\nTwo-intermediary transitivity count distribution (observed events):\n")
+print(table(
+  cc_transitivity$transitivity_twopath_count[cc_transitivity$event == 1L],
+  useNA = "ifany", dnn = "transitivity_twopath_count"
+))
+
+# Corrected proportions should be fully observed and bounded by [0,1].
+trans_prop_cols <- c("transitivity_prop", "transitivity_twopath_prop")
+if (anyNA(cc_transitivity[, trans_prop_cols])) {
+  stop("Unexpected NA values found in corrected transitivity proportions.")
+}
+if (any(cc_transitivity$transitivity_prop < 0 |
+        cc_transitivity$transitivity_prop > 1)) {
+  stop("transitivity_prop contains values outside [0,1].")
+}
+if (any(cc_transitivity$transitivity_twopath_prop < 0 |
+        cc_transitivity$transitivity_twopath_prop > 1)) {
+  stop("transitivity_twopath_prop contains values outside [0,1].")
+}
+
+cat("\nTransitivity proportion sanity checks passed:",
+    "no NAs and all values are in [0,1].\n")
+cat("Observed events retained in cc:",
+    sum(cc_transitivity$event == 1L), "of", sum(cc$event == 1L), "\n")
+```
+
+---
+
+## 12b.1 · Temporal covariates (separate feature family)
+
+Four elapsed-time features use the same bounded construction, including appeal recency.
+For a candidate, let H(t) contain all strictly prior times that satisfy its relevant
+qualification. The time since the latest eligible event is t - sup H(t), with
+sup(empty set) = -Inf. This is an extended-real convention for missing history, not
+an assertion that an actual event occurred infinitely long ago.
+
+$$f(\Delta t)=1-\exp(-\Delta t/5000).$$
+
+Elapsed times are measured in days; appeal lags are converted from years. The transform
+is strictly increasing, f(0)=0 and f(Inf)=1. The fixed scale is 5,000 days; at that lag
+f is approximately 0.632. Missing history is represented by 1; finite lags in our
+dataset are strictly below 1. No existence indicator is fitted alongside recency.
+Independent structural path indicators and procedural main effects are unaffected.
+Age is defined for every eligible receiver; retain age in years and log(1+age).
+Individual screens compare the bounded value, log(1+bounded value), and a smooth
+of the bounded value; joint models use only the bounded value with a linear coefficient.
+
+## 12c · Shared targets and historical co-citation
+
+These features describe dyadic similarity and citation bundles rather than
+path closure. They use the sender's **other focal references**: for each
+choice set, the realised receiver for that focal event is removed from the
+sender's same-document citation set for **every** candidate in that choice set.
+This keeps the construction candidate-independent and prevents the realised
+receiver from mechanically receiving a different reference set than sampled
+alternatives.
+
+### Shared targets / bibliographic coupling
+
+A shared target is an older decision *q* that appears in the sender's other
+focal references and was also cited historically by candidate receiver *r*. In
+the implementation used here, we compare candidate *r*'s historical reference
+list with the sender's other focal references:
+
+\[
+shared\_targets\_count_{sr}(t)
+= |R^{other}_s(t) \cap R_r(t^-)|.
+\]
+
+The resulting features are:
+
+- **`sending_balance_bool`** — at least one shared cited authority.
+- **`sending_balance_count`** — number of shared targets.
+- **`sending_balance_prop`** — share of the sender's other focal references that
+  candidate *r* had already cited.
+- **`sending_balance_prop_10pp`** — the same proportion multiplied by 10, so a
+  one-unit coefficient represents a 10-percentage-point change.
+
+This is a dynamic form of **bibliographic coupling**: it asks whether the
+sender and candidate rely on similar earlier legal authorities.
+
+### Historical co-citation
+
+Co-citation asks a different question. For each other focal reference *p*, we
+look for earlier documents *x* that had cited both *p* and candidate *r*:
+
+\[
+x \rightarrow p, \qquad x \rightarrow r.
+\]
+
+`historic_co_citation_count` sums these historical *(p,x)* co-citation instances across
+the sender's other focal references. `historic_co_citation_bool` records whether at least
+one such historical bundle exists. All historical edges must occur strictly
+before focal time *t*.
+
+```{r dyadic-citation-features}
+cat("Computing shared-target and historical co-citation features ...\n")
+
+dyad_mat <- vapply(seq_len(nrow(cc)), function(i) {
+  s <- cc$sender[i]
+  r <- cc$receiver[i]
+  t <- cc$time[i]
+  other_refs <- other_refs_by_event[[as.character(cc$event_id[i])]]
+
+  # Candidate r's historical references strictly before t.
+  hist_from_r <- if (r %in% names(cit_history_by_sender)) {
+    dr <- cit_history_by_sender[[r]]
+    dr[dr$time < t, , drop = FALSE]
+  } else data.frame(receiver = character(0), time = numeric(0))
+  r_refs <- unique(hist_from_r$receiver)
+
+  shared_count <- length(intersect(other_refs, r_refs))
+  shared_bool  <- as.double(shared_count > 0L)
+  shared_prop  <- if (length(other_refs) > 0L) shared_count / length(other_refs) else 0.0
+
+  # Historical co-citation. For each p in the sender's other focal references,
+  # count earlier documents x that cited both p and candidate r.
+  hist_into_r <- if (r %in% names(cit_history_by_receiver)) {
+    dr <- cit_history_by_receiver[[r]]
+    dr[dr$time < t, , drop = FALSE]
+  } else data.frame(sender = character(0), time = numeric(0))
+  citers_r <- unique(hist_into_r$sender)
+
+  cocit_count <- 0L
+  if (length(other_refs) > 0L && length(citers_r) > 0L) {
+    for (p in other_refs) {
+      hist_into_p <- if (p %in% names(cit_history_by_receiver)) {
+        dp <- cit_history_by_receiver[[p]]
+        dp[dp$time < t, , drop = FALSE]
+      } else data.frame(sender = character(0), time = numeric(0))
+      cocit_count <- cocit_count + length(intersect(unique(hist_into_p$sender), citers_r))
+    }
+  }
+
+  c(
+    shared_bool,
+    as.double(shared_count),
+    shared_prop,
+    as.double(cocit_count > 0L),
+    as.double(cocit_count)
+  )
+}, numeric(5))
+
+cc_dyadic <- cc %>%
+  mutate(
+    sending_balance_bool      = dyad_mat[1, ],
+    sending_balance_count     = dyad_mat[2, ],
+    sending_balance_prop      = dyad_mat[3, ],
+    sending_balance_prop_10pp = 10 * dyad_mat[3, ],
+    historic_co_citation_bool          = dyad_mat[4, ],
+    historic_co_citation_count         = dyad_mat[5, ]
+  )
+
+if (anyNA(cc_dyadic$sending_balance_prop) ||
+    any(cc_dyadic$sending_balance_prop < 0 | cc_dyadic$sending_balance_prop > 1)) {
+  stop("sending_balance_prop failed sanity checks.")
+}
+
+cat("Done.\n")
+cat("\nShared targets summary (all rows):\n")
+print(summary(cc_dyadic[, c(
+  "sending_balance_bool", "sending_balance_count",
+  "sending_balance_prop", "sending_balance_prop_10pp"
+)]))
+cat("\nHistorical co-citation summary (all rows):\n")
+print(summary(cc_dyadic[, c("historic_co_citation_bool", "historic_co_citation_count")]))
+```
+
+---
+
+## 13 · Fit individual REMs and save outputs
+
+```{r fit-and-save-individual-rems}
+# -----------------------------------------------------------------------------
+# 13.1 Collect the feature tables into one modelling dataset
+# -----------------------------------------------------------------------------
+
+stopifnot(
+  nrow(cc) == nrow(cc_endog),
+  nrow(cc) == nrow(cc_exog),
+  nrow(cc) == nrow(cc_procedural),
+  nrow(cc) == nrow(cc_transitivity),
+  nrow(cc) == nrow(cc_dyadic)
+)
+
+model_data <- cc
+
+# Citation history needed for recency (not a separate endogenous screening group)
+model_data$last_cited_days     <- cc_endog$last_cited_days
+
+# Exogenous / institutional features
+model_data$receiver_age_years           <- cc_exog$receiver_age_years
+model_data$receiver_age_log             <- cc_exog$receiver_age_log
+model_data$receiver_type                <- factor(cc_exog$receiver_type)
+model_data$sender_type                  <- factor(cc_exog$sender_type)
+model_data$same_institution             <- cc_exog$same_institution
+model_data$institution_pair             <- factor(cc_exog$institution_pair)
+
+# Procedural features
+procedural_columns <- setdiff(names(cc_procedural), names(cc))
+model_data[procedural_columns] <- cc_procedural[procedural_columns]
+# Transitivity features
+model_data$transitivity_count             <- cc_transitivity$transitivity_count
+model_data$transitivity_log_count         <- cc_transitivity$transitivity_log_count
+model_data$transitivity_bool                <- cc_transitivity$transitivity_bool
+model_data$transitivity_prop                <- cc_transitivity$transitivity_prop
+model_data$transitivity_twopath_count     <- cc_transitivity$transitivity_twopath_count
+model_data$transitivity_twopath_log_count <- cc_transitivity$transitivity_twopath_log_count
+model_data$transitivity_twopath_bool                <- cc_transitivity$transitivity_twopath_bool
+model_data$transitivity_twopath_prop      <- cc_transitivity$transitivity_twopath_prop
+model_data$transitive_last_cited_days      <- cc_transitivity$transitive_last_cited_days
+model_data$twopath_transitive_last_cited_days <- cc_transitivity$twopath_transitive_last_cited_days
+model_data$transitivity_prop_10pp         <- cc_transitivity$transitivity_prop_10pp
+model_data$transitivity_twopath_prop_10pp <- cc_transitivity$transitivity_twopath_prop_10pp
+
+# Dyadic citation-similarity features
+model_data$sending_balance_bool      <- cc_dyadic$sending_balance_bool
+model_data$sending_balance_count     <- cc_dyadic$sending_balance_count
+model_data$sending_balance_prop      <- cc_dyadic$sending_balance_prop
+model_data$sending_balance_prop_10pp <- cc_dyadic$sending_balance_prop_10pp
+model_data$historic_co_citation_bool          <- cc_dyadic$historic_co_citation_bool
+model_data$historic_co_citation_count         <- cc_dyadic$historic_co_citation_count
+
+# Separate temporal features from structural transitivity in the exported data.
+cc_temporal <- cc %>% dplyr::select(event_id, event, sender, receiver, time, status)
+cc_temporal$last_cited_days <- cc_endog$last_cited_days
+cc_temporal$transitive_last_cited_days <- cc_transitivity$transitive_last_cited_days
+cc_temporal$twopath_transitive_last_cited_days <- cc_transitivity$twopath_transitive_last_cited_days
+
+# Event-type indicator
+model_data$status <- factor(cc$status, levels = c("citation", "appeal"))
+
+cat("\nEvent type distribution in event/non-event dataset:\n")
+print(table(model_data$status, model_data$event,
+            dnn = c("status", "event/non-event")))
+
+# -----------------------------------------------------------------------------
+# 13.2 Factors, historical combined-network statistics and recency construction
+# -----------------------------------------------------------------------------
+options(contrasts = c("contr.treatment", "contr.poly"))
+institutions <- c("EC", "GC", "CJEU")
+model_data$sender_type <- factor(model_data$sender_type, levels = institutions)
+model_data$receiver_type <- factor(model_data$receiver_type, levels = institutions)
+model_data$institution_pair <- interaction(model_data$sender_type,
+  model_data$receiver_type, sep = "_to_", drop = TRUE, lex.order = TRUE)
+# The procedural factors were constructed in Section 11, including dual-route levels.
+stopifnot(!anyNA(model_data$sender_type), !anyNA(model_data$receiver_type),
+  !anyNA(model_data$procedural_role), !anyNA(model_data$status))
+
+network_stats <- function(edge_history, candidates) {
+  incoming <- split(edge_history$time, edge_history$receiver)
+  outgoing <- split(edge_history$time, edge_history$sender)
+  prior <- lapply(seq_len(nrow(candidates)), function(i) {
+    times <- incoming[[as.character(candidates$receiver[i])]]
+    times[times < candidates$time[i]]
+  })
+  indegree <- lengths(prior)
+  outdegree <- vapply(seq_len(nrow(candidates)), function(i) {
+    as.integer(sum(outgoing[[as.character(candidates$receiver[i])]] < candidates$time[i]))
+  }, integer(1))
+  recent <- vapply(seq_along(prior), function(i) {
+    as.integer(sum(prior[[i]] >= candidates$time[i] - 5 * 365.25))
+  }, integer(1))
+  # Use the original node universe and graph conventions, calculating only
+  # the requested candidate receiver values rather than storing every node/time.
+  pr <- auth <- numeric(nrow(candidates))
+  time_rows <- split(seq_len(nrow(candidates)), candidates$time)
+  for (idx in time_rows) {
+    t <- candidates$time[idx[1L]]
+    available <- nodes_clean$node_id[nodes_clean$node_date < as.Date(origin) + t]
+    edges <- edge_history[edge_history$time < t & edge_history$sender %in% available &
+                            edge_history$receiver %in% available, c("sender", "receiver"), drop = FALSE]
+    stopifnot(length(available)>0L, all(as.character(candidates$receiver[idx]) %in% available))
+    if (!nrow(edges)) {
+      pr[idx] <- ifelse(candidates$receiver[idx] %in% available, 1 / length(available), 0)
+    } else {
+      g <- igraph::graph_from_data_frame(edges, directed = TRUE,
+        vertices = data.frame(name = available, stringsAsFactors = FALSE))
+      pv <- igraph::page_rank(g, directed = TRUE, damping = 0.85)$vector
+      av <- igraph::authority_score(g, weights = NA, scale = TRUE)$vector
+      stopifnot(all(is.finite(pv)), abs(sum(pv)-1)<1e-7,
+        all(pv >= .15/length(available)-1e-9), all(pv<=1+1e-9),
+        all(is.finite(av)), min(av)>=-1e-8, abs(max(av)-1)<1e-6)
+      av[] <- pmin(1,pmax(0,av))
+      stopifnot(all(as.character(candidates$receiver[idx]) %in% available))
+      pr[idx] <- unname(pv[as.character(candidates$receiver[idx])])
+      auth[idx] <- unname(av[as.character(candidates$receiver[idx])])
+    }
+  }
+  stopifnot(all(is.finite(pr)),all(is.finite(auth)),all(pr>0),all(pr<=1+1e-9),all(auth>=0 & auth<=1))
+  data.frame(indegree = indegree, log_indegree = log1p(indegree),
+    outdegree = outdegree, log_outdegree = log1p(outdegree),
+    ever_received = as.integer(indegree > 0L), incoming_5y = recent,
+    authority = auth, pagerank = pr, pagerank_1000 = 1000 * pr,
+    log_pagerank = log1p(1000 * pr))
+}
+
+stat_names <- c("indegree", "log_indegree", "outdegree", "log_outdegree",
+  "ever_received", "incoming_5y", "authority", "pagerank", "pagerank_1000", "log_pagerank")
+combined_codes <- paste0("receiver_combined_", stat_names)
+cat("Computing historical combined-network statistics ...\n")
+model_data[combined_codes] <- setNames(network_stats(select(events, sender, receiver, time), model_data), combined_codes)
+
+# Latest prior appeal in either direction; no future or same-time links.
+appeal_times <- split(c(appeals_events$time, appeals_events$time),
+                      c(appeals_events$receiver, appeals_events$sender))
+model_data$receiver_last_appeal_years <- vapply(seq_len(nrow(model_data)), function(i) {
+  times <- appeal_times[[as.character(model_data$receiver[i])]]
+  times <- times[times < model_data$time[i]]
+  if (!length(times)) return(NA_real_)
+  (model_data$time[i] - max(times)) / 365.25
+}, numeric(1))
+# Use raw NA only where the historical search found no qualifying event.
+# Cross-check independently constructed degree/path indicators before transforming.
+stopifnot(all(is.na(model_data$last_cited_days) == (cc_endog$receiver_ever_cited == 0L)),
+  all(is.na(model_data$transitive_last_cited_days) == (model_data$transitivity_bool == 0L)),
+  all(is.na(model_data$twopath_transitive_last_cited_days) == (model_data$transitivity_twopath_bool == 0L)),
+  all(is.na(model_data$receiver_last_appeal_years) ==
+    (model_data$receiver_has_been_appealed == 0L & model_data$receiver_has_appealed == 0L)))
+recency_features <- c(last_cited_days = "last_cited_bounded",
+  transitive_last_cited_days = "transitive_last_cited_bounded",
+  twopath_transitive_last_cited_days = "twopath_transitive_last_cited_bounded",
+  receiver_last_appeal_years = "receiver_last_appeal_bounded")
+recency_c_days <- 5000
+transform_recency <- function(delta_days, c = recency_c_days) {
+  stopifnot(!any(is.nan(delta_days)), length(c)==1L, is.finite(c), c>0)
+  absent <- is.na(delta_days) | delta_days == Inf
+  stopifnot(all(is.finite(delta_days[!absent])), all(delta_days[!absent] >= 0))
+  out <- -expm1(-delta_days / c)
+  out[absent] <- 1
+  stopifnot(all(is.finite(out)), all(out >= 0 & out <= 1),
+    all(out[absent] == 1), all(out[!absent] < 1))
+  out
+}
+stopifnot(isTRUE(all.equal(transform_recency(c(0,5000,NA_real_,Inf)),c(0,1-exp(-1),1,1))))
+temporal_bases <- c("receiver_age_years", unname(recency_features))
+temporal_logs <- setNames(c("receiver_age_log", paste0(unname(recency_features), "_log")), temporal_bases)
+recency_validation <- bind_rows(lapply(names(recency_features), function(v) {
+  raw <- model_data[[v]]
+  days <- if (v == "receiver_last_appeal_years") raw * 365.25 else raw
+  bounded <- transform_recency(days)
+  name <- unname(recency_features[v])
+  # Raw elapsed times are exported for audit, not used in the design.
+  cc_temporal[[paste0(v, "_raw")]] <<- raw
+  cc_temporal[[name]] <<- bounded
+  model_data[[name]] <<- bounded
+  model_data[[temporal_logs[[name]]]] <<- log1p(bounded)
+  data.frame(variable = name, n = length(bounded), n_absent = sum(is.na(raw)),
+    n_at_one = sum(bounded == 1), min = min(bounded), max = max(bounded),
+    median = median(bounded), mean = mean(bounded), scale_days = recency_c_days)
+}))
+# No dedicated history indicators or raw NA-valued recency columns in the estimation data.
+model_data[names(recency_features)] <- NULL
+cc_temporal[names(recency_features)] <- NULL
+print(recency_validation)
+stopifnot(all(is.finite(model_data$receiver_age_years)), all(model_data$receiver_age_years > 0))
+
+# -----------------------------------------------------------------------------
+# 13.3 One registry row per model; R formula terms, not hand-built cell flags
+# -----------------------------------------------------------------------------
+feature_metadata <- data.frame()
+register <- function(feature, label, group, rhs, construction, variable = NA_character_,
+                     reduced = "1", nonlinear = FALSE, test = "LRT vs null") {
+  stopifnot(length(feature) == 1L, !feature %in% feature_metadata$feature)
+  feature_metadata <<- bind_rows(feature_metadata, data.frame(feature, label, group,
+    rhs, reduced, construction, variable, nonlinear, test, stringsAsFactors = FALSE))
+}
+add_main <- function(v, label, group, description) {
+  register(v, label, group, v, description, variable = v)
+}
+add_interaction <- function(id, label, group, full, reduced, description) {
+  register(id, label, group, full, description, reduced = reduced,
+    test = "LRT for interaction")
+}
+add_main("sender_type", "Sender institution (factor)", "Institution", "EC, GC, CJEU; EC reference; sender is fixed within a choice set")
+add_main("receiver_type", "Receiver institution (factor)", "Institution", "EC, GC, CJEU; EC reference")
+add_main("institution_pair", "Sender–receiver institution pair (factor)", "Institution", "All observed institutional pairs; whole-factor effect")
+add_main("same_institution", "Same institution", "Institution", "Indicator: sender and receiver share an institution")
+add_main("status", "Candidate event type (factor)", "Event Type", "Citation (reference) or appeal")
+stat_labels <- c("indegree", "log indegree", "outdegree", "log outdegree",
+  "previously received event", "incoming events in prior five years", "HITS authority",
+  "PageRank", "PageRank × 1,000", "log PageRank")
+stat_desc <- c("Incoming edge count", "log(1 + incoming edge count)", "Outgoing edge count",
+  "log(1 + outgoing edge count)", "Incoming edge count > 0", "Incoming edge count in preceding five years",
+  "Directed HITS authority (scaled)", "Directed PageRank", "1,000 × PageRank", "log(1 + 1,000 × PageRank)")
+for (i in seq_along(combined_codes)) add_main(combined_codes[i], paste("Receiver", stat_labels[i]),
+  "Endogenous", paste(stat_desc[i], "in the combined historical citation/appeal network, strictly before focal time"))
+
+# Keep the existing structural/dyadic screening measures.
+structural <- "Structural network statistic"; transformation <- "Transformation"; normalisation <- "Normalisation"
+feature_rows <- function(feature, label, construction, group, type) {
+  data.frame(feature, label, construction, group, stringsAsFactors = FALSE)
+}
+structural_registry <- bind_rows(
+  feature_rows(c("transitivity_count","transitivity_log_count","transitivity_bool",
+                 "transitivity_prop","transitivity_prop_10pp","transitivity_twopath_count",
+                 "transitivity_twopath_log_count","transitivity_twopath_bool","transitivity_twopath_prop",
+                 "transitivity_twopath_prop_10pp"),
+    c("One-intermediary count","One-intermediary log count","Any one-intermediary path",
+      "One-intermediary proportion","One-intermediary proportion per 10 pp",
+      "Two-intermediary count","Two-intermediary log count","Any two-intermediary path",
+      "Two-intermediary proportion","Two-intermediary proportion per 10 pp"),
+    c("Other focal references p with a prior citation to the candidate receiver",
+      "log(1 + one-intermediary count)","One-intermediary count > 0",
+      "One-intermediary count divided by all other focal references; 0 when denominator is 0",
+      "10 × one-intermediary proportion",
+      "Number of prior (p,q) opportunities with a prior q → receiver citation, for p in the other focal references",
+      "log(1 + two-intermediary count)","Two-intermediary count > 0",
+      "Two-intermediary count divided by all prior distinct (p,q) opportunities from the other focal references; 0 when denominator is 0",
+      "10 × two-intermediary proportion"), "Transitivity",
+    rep(c(structural,transformation,transformation,normalisation,transformation),2)),
+  feature_rows(c("sending_balance_bool","sending_balance_count","sending_balance_prop","sending_balance_prop_10pp",
+                 "historic_co_citation_bool","historic_co_citation_count"),
+    c("Any shared cited authority","Number of shared cited authorities","Share of shared cited authorities",
+      "Share of shared cited authorities per 10 pp","Any historical co-citation","Historical co-citation count"),
+    c("Shared-target count > 0","Intersection of sender's other focal references and receiver's prior targets",
+      "Shared-target count divided by number of other focal references; 0 when denominator is 0",
+      "10 × shared-target proportion","Historical co-citation count > 0",
+      "Number of (p,x) instances where earlier document x cited both the receiver and another focal reference p"),
+    "Dyadic similarity", c(transformation,structural,normalisation,transformation,transformation,structural))
+)
+for (i in seq_len(nrow(structural_registry))) {
+  f <- structural_registry[i, ]
+  add_main(f$feature, f$label, if (f$group == "Dyadic similarity") "Dyadic Similarity" else f$group,
+    f$construction)
+}
+
+# Procedural factors replace mutually exclusive v15 binary combinations.
+add_main("appeal_history", "Prior appeal history (factor)", "Procedural Main Effects",
+  "Neither (reference), incoming only, outgoing only, both; strictly historical appeals")
+add_main("receiver_has_been_appealed", "Receiver was appealed", "Procedural Main Effects", "Any prior incoming appeal")
+add_main("receiver_has_appealed", "Receiver has appealed", "Procedural Main Effects", "Any prior outgoing appeal")
+add_main("receiver_incoming_appeal_source_type", "Incoming appeal institution (factor)", "Procedural Main Effects",
+  "None (reference), GC, CJEU, Multiple (both institutions); includes all prior links")
+add_main("receiver_outgoing_appeal_target_type", "Outgoing appeal institution (factor)", "Procedural Main Effects",
+  "None (reference), EC, GC, Multiple (both institutions); includes all prior links")
+add_main("receiver_appealed_in_chain", "Receiver was appealed in a two-step chain", "Procedural Main Effects", "Any prior incoming two-step appeal chain")
+add_main("receiver_appeals_in_chain", "Receiver has appealed in a two-step chain", "Procedural Main Effects", "Any prior outgoing two-step appeal chain")
+add_main("procedural_role", "Institution-specific procedural role (factor)", "Procedural Main Effects",
+  "Original detailed institutional role factor, including explicit dual-route categories")
+procedural_vars <- c("appeal_history", "receiver_has_been_appealed", "receiver_has_appealed",
+  "receiver_incoming_appeal_source_type", "receiver_outgoing_appeal_target_type",
+  "receiver_appealed_in_chain", "receiver_appeals_in_chain")
+for (v in procedural_vars) {
+  lab <- feature_metadata$label[match(v, feature_metadata$feature)]
+  add_interaction(paste0("institution_x_", v), paste("Receiver institution ×", lab),
+    "Procedural × Institution Interactions", paste("receiver_type *", v),
+    paste("receiver_type +", v), "Interaction beyond additive institution and procedural effects")
+}
+
+# Temporal main models: age, or bounded recency with no separate history flag.
+temporal_labels <- c("Receiver age", "Direct citation recency", "Citation recency through one intermediary",
+  "Citation recency through two intermediaries", "Receiver time since last appeal")
+temporal_description <- c("Receiver age in years",
+  "Days since any prior citation of the receiver",
+  "Days since most recent prior p -> receiver citation from another focal reference p",
+  "Days since most recent prior q -> receiver citation reachable through another focal reference and a prior p -> q path",
+  "Days since most recent prior incoming or outgoing appeal")
+for (i in seq_along(temporal_bases)) {
+  v <- temporal_bases[i]; logv <- temporal_logs[[v]]
+  desc <- paste0(temporal_description[i], if (i > 1L)
+    "; bounded: 1 - exp(-days/5000); no qualifying history = 1" else "")
+  register(v, paste(temporal_labels[i], "– Linear"), "Temporal", v, desc, variable = v)
+  register(logv, paste(temporal_labels[i], "– Log"), "Temporal", logv,
+    paste0(desc, "; log(1 + modelling value)"), variable = logv)
+  register(paste0(v, "_nonlinear"), paste(temporal_labels[i], "– Non-linear"), "Temporal",
+    paste0("s(", v, ")"), paste0(desc, "; penalised smooth of modelling value"),
+    variable = v, nonlinear = TRUE, test = "Approximate GAM omnibus")
+}
+
+# Multiplex = candidate event type, not the historical edge-network type.
+# Each model contains the corresponding lower-order terms; the omnibus LRT
+# tests only the interaction block. No new nonlinear interaction models.
+base_registry <- feature_metadata
+multiplex_group <- function(group, v) {
+  if (v == "sender_type") return("Event Type × Sender")
+  if (v == "receiver_type") return("Event Type × Receiver")
+  if (v %in% c("institution_pair", "same_institution")) return("Event Type × Institution Pair")
+  if (group == "Procedural Main Effects") return("Event Type × Procedural")
+  if (group %in% c("Endogenous", "Temporal", "Transitivity", "Dyadic Similarity")) return(paste("Event Type ×", group))
+  NA_character_
+}
+for (i in seq_len(nrow(base_registry))) {
+  f <- base_registry[i, ]; v <- f$variable
+  if (is.na(v) || f$nonlinear || v == "status") next
+  g <- multiplex_group(f$group, v); if (is.na(g)) next
+  # For each temporal feature, interact the actual transformed covariate.
+  add_interaction(paste0("event_x_", f$feature), paste("Event type ×", f$label), g,
+    paste0("status * (", f$rhs, ")"), paste("status +", f$rhs),
+    paste0("Does this feature differ between candidate citations and appeals? ", f$construction))
+}
+# v18: common symbolic registry for individual screens and joint specifications.
+# In and Out route contrasts are relative to an active single-route reference.
+# Keep I and O separately: no appeal is the baseline for those indicators.
+model_data$in_route_cjeu_only <- as.integer(model_data$receiver_incoming_appeal_source_type == "CJEU")
+model_data$in_route_dual <- as.integer(model_data$receiver_incoming_appeal_source_type == "Multiple")
+model_data$out_route_gc_only <- as.integer(model_data$receiver_outgoing_appeal_target_type == "GC")
+model_data$out_route_dual <- as.integer(model_data$receiver_outgoing_appeal_target_type == "Multiple")
+stopifnot(all(model_data$receiver_has_been_appealed ==
+  as.integer(model_data$receiver_incoming_appeal_source_type != "None")),
+  all(model_data$receiver_has_appealed ==
+  as.integer(model_data$receiver_outgoing_appeal_target_type != "None")))
+proc_symbols <- c("I", "O", "I2", "O2", "In", "Out")
+term_vars <- list(E = "status", R = "receiver_type", S = "sender_type",
+  I = "receiver_has_been_appealed", O = "receiver_has_appealed",
+  I2 = "receiver_appealed_in_chain", O2 = "receiver_appeals_in_chain",
+  In = c("in_route_cjeu_only", "in_route_dual"),
+  Out = c("out_route_gc_only", "out_route_dual"))
+# Explicit interaction families, shared by the screens, joint models and ablations.
+interaction_families <- list(
+  receiver_procedure = lapply(proc_symbols, function(z) c("R", z)),
+  sender_procedure = lapply(proc_symbols, function(z) c("S", z)),
+  sender_receiver = list(c("S", "R")),
+  incoming_outgoing = list(c("I", "O")),
+  event_type = lapply(c("R", "S", proc_symbols), function(z) c("E", z)))
+f2_pairs <- unlist(interaction_families, recursive = FALSE, use.names = FALSE)
+f1_symbols <- c("R", "S", proc_symbols)
+expand_symbols <- function(symbols, mapping = term_vars) {
+  grid <- expand.grid(unname(mapping[symbols]), stringsAsFactors = FALSE)
+  apply(grid, 1L, paste, collapse = ":")
+}
+expand_list <- function(symbol_list, mapping = term_vars) {
+  unique(unlist(lapply(symbol_list, expand_symbols, mapping = mapping), use.names = FALSE))
+}
+# Existing v17 screens use the full route factors. Retain these tests and use
+# the same full-factor convention for complementary screens. They screen all
+# route levels vs None, not just the incremental contrast conditional on I/O.
+screen_vars <- term_vars
+screen_vars$In <- "receiver_incoming_appeal_source_type"
+screen_vars$Out <- "receiver_outgoing_appeal_target_type"
+canonical_terms <- function(rhs) {
+  tl <- attr(terms(as.formula(paste("~", rhs))), "term.labels")
+  sort(vapply(strsplit(tl, ":", fixed = TRUE), function(x) paste(sort(x), collapse = ":"), character(1)))
+}
+formula_signature <- function(full, reduced) paste(paste(canonical_terms(full), collapse = "+"),
+  paste(canonical_terms(reduced), collapse = "+"), sep = " | ")
+existing_signatures <- vapply(seq_len(nrow(feature_metadata)), function(i)
+  formula_signature(feature_metadata$rhs[i], feature_metadata$reduced[i]), character(1))
+
+for (symbols in f2_pairs) {
+  vars <- unlist(screen_vars[symbols], use.names = FALSE)
+  full <- paste(vars, collapse = " * ")
+  reduced <- interaction_reduced_rhs(vars)
+  sig <- formula_signature(full, reduced)
+  if (sig %in% existing_signatures) next
+  add_interaction(paste0("v18_x_", paste(symbols, collapse = "_")),
+    paste(symbols, collapse = " × "), "Additional F2 interaction screens", full, reduced,
+    "Additional interaction beyond all lower-order terms; fixed choice sets; route factors include None and Multiple")
+  existing_signatures <- c(existing_signatures, sig)
+}
+# Preserve non-policy individual time-varying screens, deduplicated by
+# constant full/reduced formula. Route factors retain the original individual
+# full-factor convention, distinct from the incremental route contrasts in J1–J3.
+feature_metadata$time_varying <- FALSE
+register_tv <- function(id, full, reduced, label) {
+  register(id, paste("Time-varying", label), "Time-varying effects", full,
+    "Calendar-time varying coefficient(s) of additional term; lower-order terms constant; penalised constant comparator",
+    reduced = reduced, test = "Heuristic conditional Wald: time deviations")
+  feature_metadata$time_varying[nrow(feature_metadata)] <<- TRUE
+}
+tv_specs <- c(lapply(unique(c("status", "receiver_type", "sender_type", procedural_vars, "procedural_role")), function(v) c(v)),
+  lapply(procedural_vars, function(v) c("receiver_type", v)),
+  lapply(f2_pairs, function(z) unlist(screen_vars[z], use.names=FALSE)))
+tv_seen <- character()
+for (vars in tv_specs) {
+  full <- paste(vars, collapse=" * "); reduced <- if(length(vars)==1L) "1" else interaction_reduced_rhs(vars)
+  sig <- formula_signature(full,reduced)
+  if(sig %in% tv_seen) next
+  tv_seen <- c(tv_seen,sig)
+  register_tv(paste0("tv_",paste(vars,collapse="__")),full,reduced,paste(vars,collapse=" × "))
+}
+stopifnot(!any(grepl("policy_period",feature_metadata$rhs,fixed=TRUE)),
+  sum(!feature_metadata$time_varying) == 117L, sum(feature_metadata$time_varying) == 34L)
+# Parse all registry formulas with their IDs before estimation. This also checks
+# that every newly generated interaction retains exactly its lower-order terms.
+for (i in seq_len(nrow(feature_metadata))) {
+  spec <- feature_metadata[i, , drop = FALSE]
+  tryCatch({
+    full_terms <- canonical_terms(spec$rhs)
+    reduced_terms <- canonical_terms(spec$reduced)
+    if (startsWith(spec$feature, "v18_x_")) {
+      stopifnot(all(reduced_terms %in% full_terms),
+                length(setdiff(full_terms, reduced_terms)) == 1L)
+    }
+  }, error = function(e) stop("Invalid registry formula for ", spec$feature,
+    ": ", conditionMessage(e), call. = FALSE))
+}
+features_to_test <- feature_metadata$feature
+cat("Registered v20 individual specifications:", length(features_to_test), "\n")
+print(table(feature_metadata$group))
+stopifnot(!anyDuplicated(features_to_test), sum(feature_metadata$nonlinear) == 5L,
+          !any(feature_metadata$group %in% c("Citation Endogenous", "Appeal Endogenous")))
+model_data$candidate_id <- seq_len(nrow(model_data))
+model_data_k5 <- model_data
+stopifnot(all(table(model_data_k5$event_id) == 6L),
+  all(table(model_data_k5$event_id[model_data_k5$event == 1L]) == 1L),
+  !anyDuplicated(model_data_k5$candidate_id))
+
+# -----------------------------------------------------------------------------
+# 13.4 Fit feature-level models on a fixed sample and test whole effects
+# -----------------------------------------------------------------------------
+out_dir <- file.path(dirname(file_path), "amorem_v20_outputs")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+base_feature <- function(feature) {
+  if (endsWith(feature, "_nonlinear")) sub("_nonlinear$", "", feature) else feature
+}
+is_binary <- function(x) is.numeric(x) && length(x) && all(na.omit(x) %in% c(0, 1))
+# A genuine missing/invalid feature is an error, not a reason to change the risk set.
+validate_sample <- function(dat, rhs) {
+  vars <- all.vars(as.formula(paste("~", rhs)))
+  stopifnot(all(vars %in% names(dat)), all(table(dat$event_id) == 6L),
+            all(table(dat$event_id[dat$event == 1L]) == 1L))
+  for (v in vars) {
+    x <- dat[[v]]
+    if (anyNA(x) || (is.numeric(x) && any(!is.finite(x))))
+      stop("Genuine missing/non-finite values in ", v, "; resolve before comparison")
+  }
+  invisible(TRUE)
+}
+# Validate the entire registry before fitting, not after silently dropping rows.
+for (rhs in unique(feature_metadata$rhs)) validate_sample(model_data_k5, rhs)
+choice_loglik <- function(eta, event, event_id) {
+  sum(vapply(split(seq_along(eta), event_id), function(i) {
+    m <- max(eta[i]); sum(eta[i][event[i] == 1L] - m) - log(sum(exp(eta[i] - m)))
+  }, numeric(1)))
+}
+null_loglik <- function(dat) -sum(log(as.numeric(table(dat$event_id))))
+# In a conditional choice likelihood, stratum-constant columns vanish. Construct
+# the formula design using R factors/treatment contrasts, then remove structural
+# zeros and linear dependencies AFTER within-choice-set centering. Reduced-model
+# columns come first so the interaction test uses a genuinely nested design.
+within_center <- function(X, ids) {
+  if (!ncol(X)) return(X)
+  g <- match(ids, unique(ids)); totals <- rowsum(X, g, reorder = FALSE)
+  X - (totals / tabulate(g))[g, , drop = FALSE]
+}
+formula_matrix <- function(rhs, dat) {
+  X <- model.matrix(as.formula(paste("~", rhs)), data = dat,
+                    contrasts.arg = NULL)
+  X[, colnames(X) != "(Intercept)", drop = FALSE]
+}
+independent_design <- function(X, ids, tol = 1e-9) {
+  original_names <- colnames(X)
+  Z <- within_center(X, ids)
+  scales <- sqrt(colMeans(Z^2))
+  # Remove exact zero or numerically constant columns relative to their own scale.
+  raw_scale <- if (ncol(X)) apply(abs(X), 2L, max) else numeric()
+  candidates <- which(is.finite(scales) & scales > tol * pmax(raw_scale, .Machine$double.xmin))
+  if (!length(candidates)) return(list(X = matrix(numeric(), nrow(X), 0L),
+    original = character(), scale = numeric(), dropped = original_names, rank = 0L))
+  W <- sweep(Z[, candidates, drop = FALSE], 2L, scales[candidates], "/")
+  q <- qr(W, tol = tol, LAPACK = FALSE)
+  idx <- candidates[q$pivot[seq_len(q$rank)]]
+  # Keep coefficients on a scaled design for numerical conditioning; the mapping
+  # below restores original coefficient units and is saved with every fit.
+  D <- sweep(Z[, idx, drop = FALSE], 2L, scales[idx], "/")
+  colnames(D) <- paste0("x", seq_len(ncol(D)))
+  list(X = D, original = original_names[idx], scale = unname(scales[idx]),
+    dropped = original_names[setdiff(seq_along(original_names), idx)], rank = ncol(D))
+}
+make_designs <- function(full, reduced, dat) {
+  X0 <- formula_matrix(reduced, dat); X1 <- formula_matrix(full, dat)
+  d0 <- independent_design(X0, dat$event_id)
+  extra <- X1[, !colnames(X1) %in% colnames(X0), drop = FALSE]
+  same_names <- intersect(colnames(X0), colnames(X1))
+  for (nm in same_names) if (!isTRUE(all.equal(X0[, nm], X1[, nm], tolerance = 1e-12)))
+    extra <- cbind(extra, X1[, nm, drop = FALSE])
+  d1 <- independent_design(cbind(X0, extra), dat$event_id)
+  # Duplicate full/reduced names are expected. The reduced model's column space
+  # must be contained in the full design, including when cells are impossible.
+  check <- independent_design(cbind(X1, X0), dat$event_id)
+  full_only <- independent_design(X1, dat$event_id)
+  stopifnot(d1$rank == check$rank, d1$rank == full_only$rank, d1$rank >= d0$rank)
+  list(full = d1, reduced = d0)
+}
+separating_columns <- function(X, dat) {
+  if (!ncol(X)) return(character())
+  chosen <- which(dat$event == 1L); alt <- which(dat$event == 0L)
+  ci <- chosen[match(dat$event_id[alt], dat$event_id[chosen])]
+  colnames(X)[vapply(seq_len(ncol(X)), function(j) {
+    z <- X[ci, j] - X[alt, j]
+    tol <- 1e-10 * max(abs(z), .Machine$double.xmin)
+    (all(z >= -tol) && any(z > tol)) || (all(z <= tol) && any(z < -tol))
+  }, logical(1))]
+}
+control_range <- function(dat) {
+  counts <- as.integer(table(dat$event_id)) - 1L
+  if (!length(counts)) return(NA_character_)
+  if (min(counts) == max(counts)) as.character(min(counts)) else paste(range(counts), collapse = "–")
+}
+support_count_matrix <- function(X, ids) {
+  if (!ncol(X)) return(0L)
+  g <- match(ids, unique(ids))
+  sum(rowsum(matrix(rowSums(X^2), ncol = 1L), g, reorder = FALSE) > 1e-16)
+}
+fit_backend <- function(dat, rhs, design = NULL) {
+  if (is.null(design)) {
+    vars <- all.vars(as.formula(paste("~", rhs)))
+    fd <- as.data.frame(dat[, vars, drop = FALSE])
+  } else {
+    fd <- as.data.frame(design$X)
+    rhs <- paste(colnames(design$X), collapse = " + ")
+  }
+  fd$event <- dat$event
+  fd$surv_time <- 1
+  fd$stratum_id <- match(dat$event_id, unique(dat$event_id))
+  form <- as.formula(paste("cbind(surv_time, stratum_id) ~", rhs))
+  warnings <- character()
+  fit <- withCallingHandlers(mgcv::gam(form, family = mgcv::cox.ph(), weights = event,
+    data = fd, method = "REML", na.action = na.fail), warning = function(w) {
+      warnings <<- c(warnings, conditionMessage(w)); invokeRestart("muffleWarning")
+    })
+  if (isFALSE(fit$converged) || any(!is.finite(coef(fit))) ||
+      any(grepl("infinite|not converg|did not converg|iteration limit|step fail", warnings, ignore.case = TRUE)))
+    stop("Unstable fit: ", paste(warnings, collapse = "; "))
+  lp <- as.numeric(predict(fit, newdata = fd, type = "link"))
+  ll <- as.numeric(logLik(fit))
+  direct <- choice_loglik(lp, dat$event, dat$event_id)
+  if (!is.finite(direct) || !is.finite(ll) || abs(direct - ll) > 1e-3)
+    stop("Likelihood validation failed: GAM ", ll, "; direct ", direct)
+  if (!is.null(design)) {
+    fit$amorem_design <- list(original = design$original, scale = design$scale,
+      dropped = design$dropped, centered_within_choice_set = TRUE)
+    fit$amorem_original_coefficients <- setNames(as.numeric(coef(fit)) / design$scale,
+                                                design$original)
+    fit$amorem_original_vcov <- vcov(fit) / outer(design$scale, design$scale)
+    dimnames(fit$amorem_original_vcov) <- list(design$original, design$original)
+  }
+  list(fit = fit, warnings = warnings, ll = ll)
+}
+# Mandatory smoke test: same fixed choice sets, exact clogit vs GAM vs direct LL.
+validation_dat <- model_data_k5
+validation_dat$x <- validation_dat$receiver_combined_log_indegree
+reference_fit <- survival::clogit(event ~ x + strata(event_id), data = validation_dat, method = "exact")
+validation_design <- independent_design(formula_matrix("x", validation_dat), validation_dat$event_id)
+validation_fit <- fit_backend(validation_dat, "x", validation_design)
+validation <- data.frame(clogit_coefficient = unname(coef(reference_fit)[1L]),
+  gam_coefficient = unname(validation_fit$fit$amorem_original_coefficients[1L]),
+  clogit_loglik = as.numeric(logLik(reference_fit)), gam_loglik = validation_fit$ll,
+  direct_choice_loglik = choice_loglik(coef(reference_fit)[1L] * validation_dat$x,
+                                       validation_dat$event, validation_dat$event_id))
+print(validation)
+write.csv(validation, file.path(out_dir, "amorem_cox_gam_validation.csv"), row.names = FALSE)
+stopifnot(abs(validation$clogit_coefficient - validation$gam_coefficient) < 1e-4,
+  abs(validation$clogit_loglik - validation$direct_choice_loglik) < 1e-3,
+  abs(validation$gam_loglik - validation$direct_choice_loglik) < 1e-3)
+rm(reference_fit, validation_fit, validation_dat, validation_design)
+
+safe_stat <- function(expr) tryCatch({
+  z <- as.numeric(expr)[1L]; if (length(z) && is.finite(z)) z else NA_real_
+}, error = function(e) NA_real_)
+stat_from <- function(row, names_to_try) {
+  hit <- intersect(names_to_try, names(row))
+  if (length(hit)) safe_stat(row[[hit[1L]]]) else NA_real_
+}
+# v19: a common calendar-time basis, with an explicit constant plus four
+# mean-zero deviations. This is a varying-coefficient GAM represented as a
+# matrix term, so we can audit rank BEFORE fitting and supply exact penalties.
+# The mean is over observed choice sets, not over candidate-specific support.
+tv_k <- 5L
+tv_ridge <- 0.1  # fixed weak ridge; change here for sensitivity runs
+stopifnot(tv_ridge > 0)
+calendar_year <- function(dat) 1970 + as.numeric(origin + dat$time - as.Date("1970-01-01")) / 365.2425
+make_tv_basis <- function(dat) {
+  tt <- calendar_year(dat); g <- match(dat$event_id, unique(dat$event_id))
+  stopifnot(all(tt == tt[match(g, g)]), length(unique(tt)) >= tv_k)
+  # mgcv's shrinkage thin-plate regression spline, unabsorbed to expose its matrix.
+  td <- data.frame(calendar = tt[dat$event == 1L])
+  sm <- mgcv::smoothCon(mgcv::s(calendar, k = tv_k, bs = "ts"), td,
+    absorb.cons = FALSE)[[1L]]
+  B <- sm$X; m <- colMeans(B)
+  Q <- qr.Q(qr(matrix(m, ncol = 1L)), complete = TRUE)[, -1L, drop = FALSE]
+  A <- B %*% Q; Q <- sweep(Q, 2L, sqrt(colMeans(A^2)), "/")
+  S <- crossprod(Q, sm$S[[1L]] %*% Q)
+  S <- S / mean(diag(S))
+  dev <- mgcv::PredictMat(sm, data.frame(calendar = tt)) %*% Q
+  stopifnot(max(abs(colMeans(dev[dat$event == 1L, , drop = FALSE]))) < 1e-8,
+    qr(cbind(1, dev))$rank == tv_k, all(eigen(S, symmetric = TRUE, only.values = TRUE)$values > 0))
+  list(sm = sm, Q = Q, S = S, dev = dev, time = tt)
+}
+tv_basis <- make_tv_basis(model_data_k5)
+# Keep a deterministic, independent within-set basis. In a time-varying
+# model, exact constant aliases remain aliases after multiplication by time.
+# We keep the lower-order columns first and never discard a column for separation.
+tv_expand <- function(X, dat, targets, basis = tv_basis) {
+  stopifnot(!anyDuplicated(colnames(X)), nrow(X) == nrow(dat))
+  base <- independent_design(X, dat$event_id)
+  targets <- intersect(base$original, targets)
+  D <- X[, base$original, drop = FALSE]
+  parent <- setNames(rep(NA_character_, ncol(D)), colnames(D))
+  basis_index <- setNames(rep(0L, ncol(D)), colnames(D))
+  for (p in targets) {
+    nm <- paste0(p, "__tv", seq_len(ncol(basis$dev)))
+    block <- basis$dev * X[, p]; colnames(block) <- nm
+    D <- cbind(D, block); parent[nm] <- p; basis_index[nm] <- seq_len(ncol(block))
+  }
+  d <- independent_design(D, dat$event_id)
+  stopifnot(all(base$original %in% d$original))
+  d$parent <- parent[d$original]; d$basis_index <- basis_index[d$original]
+  d$raw <- D; d$base <- base; d$targets <- targets; d$basis_info <- basis[c("sm","Q","S")]
+  d$expanded_omitted <- setdiff(colnames(D), d$original)
+  # Binary treatment coefficients are penalised in original log-odds units;
+  # continuous nuisance covariates in within-set SD units. The same fixed
+  # ridge is used in constant and TV models. Deviation penalties use the
+  # original function units; transformed into the numerical fitting basis.
+  is_dev <- d$basis_index > 0L
+  binary <- vapply(d$original, function(p) all(D[, p] %in% c(0, 1)), logical(1))
+  w <- ifelse(is_dev | binary, 1 / d$scale^2, 1)
+  d$ridge <- if(d$rank) diag(w, nrow = d$rank) else matrix(numeric(),0L,0L)
+  d$rough <- matrix(0, d$rank, d$rank)
+  for (p in targets) {
+    ii <- which(!is.na(d$parent) & d$parent == p)
+    if (length(ii)) d$rough[ii, ii] <- basis$S[d$basis_index[ii], d$basis_index[ii], drop = FALSE] /
+      outer(d$scale[ii], d$scale[ii])
+  }
+  d
+}
+tv_fit <- function(d, dat, lambda = tv_ridge) {
+  if (!d$rank) return(NULL)
+  stopifnot(lambda > 0, all(is.finite(d$X)))
+  # All retained directions have a strictly positive fixed penalty. One
+  # additional REML-selected smoothness parameter is shared within each fit
+  # across its time deviations (parsimonious for sparse interaction cells).
+  pp <- list(d$ridge)
+  if (any(d$basis_index > 0L)) pp <- c(pp, list(d$rough))
+  pp$rank <- c(d$rank, if (length(pp) == 2L) sum(d$basis_index > 0L))
+  pp$sp <- c(lambda, if (length(pp$rank) == 2L) -1)
+  fd <- list(Z = d$X, event = dat$event, surv_time = rep(1, nrow(dat)),
+    stratum_id = match(dat$event_id, unique(dat$event_id)))
+  # Retry the same objective with BFGS if the default outer Newton optimizer
+  # fails. Never delete terms or silently alter the ridge/smoothing strategy.
+  attempt <- function(optimizer) {
+    warnings <- character()
+    fit <- withCallingHandlers(mgcv::gam(cbind(surv_time, stratum_id) ~ Z - 1,
+      data = fd, weights = event, family = mgcv::cox.ph(), method = "REML",
+      optimizer = optimizer, paraPen = list(Z = pp), na.action = na.fail), warning = function(w) {
+        warnings <<- c(warnings, conditionMessage(w)); invokeRestart("muffleWarning")
+      })
+    b <- as.numeric(coef(fit)); V <- vcov(fit, unconditional = FALSE)
+    if (length(b) != d$rank || isFALSE(fit$converged) || any(!is.finite(b)) ||
+        any(!is.finite(V)) || any(diag(V) <= 0) ||
+        any(grepl("not converg|did not converg|iteration limit|step fail|infinite|not positive definite", warnings, ignore.case = TRUE)))
+      stop("Unstable penalised GAM: ", paste(warnings, collapse = "; "))
+    if (!is.null(fit$outer.info$conv) && !grepl("full convergence", fit$outer.info$conv, ignore.case = TRUE))
+      stop("Smoothing optimisation: ", fit$outer.info$conv)
+    list(fit=fit,b=b,V=V,warnings=warnings)
+  }
+  first <- tryCatch(attempt(c("outer","newton")),error=identity)
+  if (inherits(first,"error")) {
+    why <- conditionMessage(first)
+    second <- tryCatch(attempt(c("outer","bfgs")),error=identity)
+    if(inherits(second,"error")) stop("Both penalised GAM optimizers failed: ",why," / ",conditionMessage(second))
+    first <- second; first$warnings <- c(paste("Retried with BFGS after:",why),first$warnings)
+  }
+  fit <- first$fit; b <- first$b; V <- first$V; warnings <- first$warnings
+  eta <- drop(d$X %*% b); ll <- choice_loglik(eta, dat$event, dat$event_id)
+  stopifnot(is.finite(ll), abs(ll - as.numeric(logLik(fit))) < 1e-3)
+  # Check the penalised first-order conditions independently of GAM.
+  # The direct likelihood check above is authoritative; the score is saved
+  # in numerical fitting coordinates as an additional diagnostic.
+  g <- match(dat$event_id, unique(dat$event_id)); emax <- as.vector(tapply(eta, g, max))
+  ex <- exp(eta - emax[g]); prob <- ex / as.vector(rowsum(ex, g, reorder = FALSE))[g]
+  score <- drop(crossprod(d$X, dat$event - prob))
+  # mgcv may rescale penalties internally; do not assume reported sp alone
+  # is in the same units as the supplied penalty matrices.
+  fit$amorem_original_coefficients <- setNames(b / d$scale, d$original)
+  fit$amorem_original_vcov <- V / outer(d$scale, d$scale)
+  dimnames(fit$amorem_original_vcov) <- list(d$original, d$original)
+  fit$amorem_tv <- list(basis = d$basis_info, parent = d$parent,
+    basis_index = d$basis_index, scale = d$scale, ridge_lambda = lambda,
+    ridge_matrix = d$ridge, roughness_matrix = d$rough, likelihood_score = score,
+    edf_by_parameter = setNames(as.numeric(fit$edf), d$original), warnings = warnings)
+  edf <- sum(fit$edf)
+  list(fit = fit, ll = ll, edf = edf, aic = safe_stat(AIC(fit)),
+    bic = -2 * ll + log(n_distinct(dat$event_id)) * edf,
+    warnings = warnings, smoothing = if (length(fit$sp)) paste(signif(fit$sp, 6), collapse = "; ") else "fixed ridge only")
+}
+# Heuristic posterior Wald summaries, conditional on the fitted penalties.
+# NOT ordinary unpenalised LRTs or calibrated frequentist significance tests.
+tv_wald <- function(fit, pars) {
+  pars <- intersect(pars, names(fit$amorem_original_coefficients))
+  if (!length(pars)) return(c(stat = NA_real_, df = 0, p = NA_real_, log_p = NA_real_))
+  b <- fit$amorem_original_coefficients[pars]
+  V <- fit$amorem_original_vcov[pars, pars, drop = FALSE]
+  ev <- eigen((V + t(V))/2, symmetric = TRUE); use <- ev$values > max(ev$values) * 1e-10
+  if (!any(use)) return(c(stat = NA_real_, df = 0, p = NA_real_, log_p = NA_real_))
+  stat <- sum(drop(crossprod(ev$vectors[, use, drop = FALSE], b))^2 / ev$values[use]); df <- sum(use)
+  c(stat = stat, df = df, p = pchisq(stat, df, lower.tail = FALSE),
+    log_p = pchisq(stat, df, lower.tail = FALSE, log.p = TRUE))
+}
+tv_curve_schema <- data.frame(model_id=character(), parameter=character(), calendar_year=numeric(),
+  year=integer(), estimate=numeric(), std_error=numeric(), lower=numeric(), upper=numeric(),
+  observed_nonzero=integer(), control_nonzero=integer(), informative_sets=integer(), support=character())
+tv_effect_schema <- data.frame(model_id=character(), parameter=character(), edf=numeric(),
+  variation_edf=numeric(), variation_rank=integer(), variation_wald=numeric(), variation_p=numeric(),
+  effect_rank=integer(), effect_wald=numeric(), effect_p=numeric(), note=character())
+tv_audit_schema <- data.frame(model_id=character(), parameter=character(), parent=character(),
+  design_status=character(), observed_nonzero=integer(), control_nonzero=integer(), separating=logical(), alias_relation=character())
+tv_records <- new.env(parent = emptyenv())
+tv_records$curves <- list(); tv_records$effects <- list(); tv_records$audit <- list(); tv_records$comparisons <- list()
+tv_audit <- function(id, X, d, dat) {
+  A <- cbind(X, d$raw[, grepl("__tv[0-9]+$", colnames(d$raw)), drop = FALSE])
+  Z <- within_center(A, dat$event_id); sep <- separating_columns(A, dat)
+  stat <- ifelse(colnames(A) %in% d$original, "Retained (penalised)",
+    ifelse(colSums(abs(A)) == 0, "Structural zero / no candidate support",
+      ifelse(colSums(Z^2) <= 1e-18, "Constant within choice sets", "Exact alias / rank deficiency")))
+  alias <- rep(NA_character_, ncol(A)); ix <- which(stat == "Exact alias / rank deficiency")
+  if (length(ix) && d$rank) {
+    M <- qr.coef(qr(d$X), Z[, ix, drop = FALSE]) / d$scale
+    for (j in seq_along(ix)) {
+      a <- M[, j]; k <- which(abs(a) > 1e-8)
+      alias[ix[j]] <- paste(sprintf("%+.6g * %s", a[k], d$original[k]), collapse = " ")
+    }
+  }
+  tv_records$audit[[id]] <- data.frame(model_id=id, parameter=colnames(A),
+    parent=ifelse(grepl("__tv[0-9]+$", colnames(A)), sub("__tv[0-9]+$", "", colnames(A)), NA_character_),
+    design_status=stat, observed_nonzero=colSums(A[dat$event == 1L,,drop=FALSE]!=0),
+    control_nonzero=colSums(A[dat$event == 0L,,drop=FALSE]!=0), separating=colnames(A) %in% sep,
+    alias_relation=alias)
+}
+tv_report <- function(id, X, d, result, dat) {
+  fit <- result$fit; b <- fit$amorem_original_coefficients; V <- fit$amorem_original_vcov
+  year <- as.integer(format(origin + dat$time, "%Y")); years <- seq(min(year), max(year))
+  grid <- 1970 + as.numeric(as.Date(paste0(years, "-07-01")) - as.Date("1970-01-01"))/365.2425
+  grid <- pmax(min(tv_basis$time), pmin(max(tv_basis$time), grid))
+  B <- mgcv::PredictMat(tv_basis$sm, data.frame(calendar = grid)) %*% tv_basis$Q
+  curves <- list(); effects <- list()
+  for (p in d$targets) {
+    vv <- which(!is.na(d$parent) & d$parent == p); pars <- d$original[vv]
+    L <- cbind(1, B[, d$basis_index[vv], drop = FALSE]); use <- c(p, pars)
+    est <- drop(L %*% b[use]); se <- sqrt(pmax(0, rowSums((L %*% V[use,use,drop=FALSE]) * L)))
+    x <- X[, p]; z <- within_center(matrix(x,ncol=1),dat$event_id)[,1]
+    obs <- vapply(years, function(y) sum(year == y & dat$event == 1L & x != 0), integer(1))
+    ctrl <- vapply(years, function(y) sum(year == y & dat$event == 0L & x != 0), integer(1))
+    inf <- vapply(years, function(y) length(unique(dat$event_id[year == y & abs(z) > 1e-10])), integer(1))
+    support <- ifelse(inf == 0, "No informative sets", ifelse(obs == 0 | ctrl == 0, "One-sided support", "Both groups represented"))
+    curves[[p]] <- data.frame(model_id=id,parameter=p,calendar_year=grid,year=years,estimate=est,
+      std_error=se,lower=est-qnorm(.975)*se,upper=est+qnorm(.975)*se,
+      observed_nonzero=obs,control_nonzero=ctrl,informative_sets=inf,support=support)
+    w <- tv_wald(fit, pars); e <- tv_wald(fit, use); ed <- fit$amorem_tv$edf_by_parameter
+    effects[[p]] <- data.frame(model_id=id,parameter=p,edf=sum(ed[use]),variation_edf=sum(ed[pars]),
+      variation_rank=unname(w['df']),variation_wald=unname(w['stat']),variation_p=unname(w['p']),
+      effect_rank=unname(e['df']),effect_wald=unname(e['stat']),effect_p=unname(e['p']),
+      note=if(length(vv)<tv_k-1L) "Partial/no deviation basis; see audit; heuristic conditional Wald" else "Heuristic conditional posterior Wald; not calibrated")
+  }
+  tv_records$curves[[id]] <- bind_rows(tv_curve_schema, bind_rows(curves))
+  tv_records$effects[[id]] <- bind_rows(tv_effect_schema, bind_rows(effects))
+}
+# Individual models: all lower-order effects stay in the model as constants;
+# only the requested additional factor/interaction is allowed to vary.
+fit_tv_individual <- function(spec, row, dat, save_fit) {
+  ds <- make_designs(spec$rhs, spec$reduced, dat)
+  X0 <- formula_matrix(spec$reduced, dat); X1 <- formula_matrix(spec$rhs, dat)
+  X <- cbind(X0, X1[, !colnames(X1) %in% colnames(X0),drop=FALSE])
+  stopifnot(ds$full$rank == independent_design(X,dat$event_id)$rank)
+  targets <- setdiff(ds$full$original, ds$reduced$original)
+  row$estimation_method <- "Penalised GAM Cox PH (REML)"; row$basis_type <- "ts; constant + deviations"
+  row$basis_dimension <- tv_k; row$test_used <- "Approximate conditional posterior Wald for time deviations"
+  d <- tv_expand(X, dat, targets); dc <- tv_expand(X, dat, character())
+  tv_audit(spec$feature, X, d, dat)
+  row$rank_full <- d$rank; row$rank_reduced <- dc$rank
+  row$n_informative <- support_count_matrix(d$X,dat$event_id)
+  if (!length(targets) || !any(d$basis_index > 0L)) {
+    row$estimation_status <- "Time-varying effect not identifiable"; row$detail <- "No additional time-varying rank after within-set audit"; return(row)
+  }
+  cfit <- tv_fit(dc,dat); fitted <- tv_fit(d,dat)
+  low <- tv_fit(tv_expand(X0,dat,character()),dat)
+  fit <- fitted$fit; w <- tv_wald(fit,d$original[d$basis_index > 0L]); e <- tv_wald(fit,c(targets,d$original[d$basis_index > 0L]))
+  row$chi_squared <- unname(w['stat']); row$ref_df <- unname(w['df']); row$p_value <- unname(w['p']); row$log_p <- unname(w['log_p'])
+  row$edf <- fitted$edf; row$log_likelihood <- fitted$ll; row$likelihood_deviance <- -2*fitted$ll
+  row$residual_deviance <- safe_stat(deviance(fit)); row$aic <- fitted$aic; row$bic <- fitted$bic
+  row$comparison_loglik <- cfit$ll; row$delta_aic <- cfit$aic - fitted$aic
+  row$smoothing_criterion <- "REML (shared deviation penalty; fixed ridge)"
+  row$smoothing_criterion_value <- safe_stat(summary(fit)$sp.criterion)
+  row$detail <- paste("Constant vs varying; BIC uses EDF; ridge",tv_ridge,"; smooth sp",fitted$smoothing,
+    "; conditional heuristic Wald, not ordinary LRT;",paste(fitted$warnings,collapse="; "))
+  tv_report(spec$feature,X,d,fitted,dat)
+  tv_records$comparisons[[spec$feature]] <- data.frame(model_id=spec$feature,
+    lower_loglik=if(is.null(low)) null_loglik(dat) else low$ll, constant_loglik=cfit$ll, varying_loglik=fitted$ll,
+    constant_edf=cfit$edf,varying_edf=fitted$edf,constant_aic=cfit$aic,varying_aic=fitted$aic,
+    delta_aic=cfit$aic-fitted$aic,constant_bic=cfit$bic,varying_bic=fitted$bic,
+    variation_rank=unname(w['df']),variation_wald=unname(w['stat']),variation_p=unname(w['p']),
+    effect_rank=unname(e['df']),effect_wald=unname(e['stat']),effect_p=unname(e['p']),ridge=tv_ridge,smooth_sp=fitted$smoothing)
+  fit$amorem_feature <- spec
+  if(save_fit) { saveRDS(fit,file.path(out_dir,paste0("amorem_fit_",spec$feature,".rds")))
+    saveRDS(cfit$fit,file.path(out_dir,paste0("amorem_fit_",spec$feature,"_constant.rds"))) }
+  row
+}
+# A synthetic separated matched sample must have a finite penalised fit, and
+# GAM's likelihood must match the directly reconstructed conditional likelihood.
+# Use a fixed matrix term to verify paraPen even before attempting real TV fits.
+tv_smoke <- function() {
+  dd <- data.frame(event_id=rep(1:20,each=6), event=rep(c(1,rep(0,5)),20))
+  X <- matrix(rep(c(0,1,0,0,0,0),20),ncol=1,dimnames=list(NULL,"separated"))
+  d <- tv_expand(X,dd,character()); f <- tv_fit(d,dd)
+  stopifnot(is.finite(f$ll),unname(f$fit$amorem_original_coefficients[1]) < 0)
+  cat("Penalised separation and conditional likelihood smoke test passed.\n")
+  # A distinct deterministic synthetic example with a changing choice effect.
+  nn <- 120L; ii <- seq_len(nn)
+  dd <- data.frame(event_id=rep(ii,each=6L),time=rep(ii*30,each=6L),event=0L)
+  choice <- ifelse(ifelse(ii <= nn/2L, ii %% 12L == 0L, ii %% 4L != 0L), 1L, 2L)
+  dd$event[(ii-1L)*6L + choice] <- 1L
+  X <- matrix(rep(c(1,0,0,0,0,0),nn),ncol=1L,dimnames=list(NULL,"test_effect"))
+  bb <- make_tv_basis(dd); d <- tv_expand(X,dd,"test_effect",basis=bb)
+  stopifnot(d$rank == tv_k, is.finite(tv_fit(d,dd)$ll))
+  cat("Calendar-time varying coefficient smoke test passed.\n")
+}
+tv_smoke()
+
+fit_one <- function(feature, save_fit = TRUE, dat = model_data_k5) {
+  spec <- feature_metadata[match(feature, feature_metadata$feature), , drop = FALSE]
+  stopifnot(nrow(spec) == 1L, !is.na(spec$feature))
+  row <- data.frame(feature = feature, n_rows = nrow(dat), n_events = n_distinct(dat$event_id),
+    n_controls = sum(dat$event == 0L), n_informative = NA_integer_, controls_per_case = control_range(dat),
+    estimation_method = "GAM Cox PH", estimation_dataset = "model_data_k5",
+    coefficient = NA_real_, std_error = NA_real_, z_value = NA_real_, p_value = NA_real_, log_p = NA_real_,
+    edf = NA_real_, ref_df = NA_real_, chi_squared = NA_real_, residual_deviance = NA_real_,
+    likelihood_deviance = NA_real_, log_likelihood = NA_real_, aic = NA_real_, bic = NA_real_,
+    ubre = NA_real_, smoothing_criterion = NA_character_, smoothing_criterion_value = NA_real_,
+    comparison_loglik = NA_real_, delta_aic = NA_real_, basis_dimension = NA_real_,
+    basis_type = NA_character_, rank_full = NA_integer_, rank_reduced = NA_integer_,
+    estimation_status = "Fitted", detail = NA_character_, test_used = spec$test)
+  # All registered features are retained in the workbook, including those that
+  # cannot be identified under the institutional hierarchy or within strata.
+  if (!nrow(dat)) { row$estimation_status <- "No eligible choice sets"; return(row) }
+  result <- tryCatch({
+    validate_sample(dat, spec$rhs)
+    if (isTRUE(spec$time_varying)) {
+      row$estimation_method <- "Penalised GAM Cox PH (REML)"
+      row$basis_dimension <- tv_k; row$basis_type <- "ts; constant + deviations"
+      return(fit_tv_individual(spec,row,dat,save_fit))
+    }
+    if (!spec$nonlinear) {
+      designs <- make_designs(spec$rhs, spec$reduced, dat)
+      d1 <- designs$full; d0 <- designs$reduced
+      row$rank_full <- d1$rank; row$rank_reduced <- d0$rank
+      row$n_informative <- support_count_matrix(d1$X, dat$event_id)
+      df <- d1$rank - d0$rank
+      if (df == 0L) {
+        row$estimation_status <- if (d1$rank == 0L) "Constant within choice sets" else "Interaction not identifiable"
+        row$detail <- "No additional estimable dimension after choice-set centering and rank check"
+        return(row)
+      }
+      # A separated full or reduced fit cannot support ordinary finite-MLE LRTs.
+      sep <- separating_columns(formula_matrix(spec$rhs, dat), dat)
+      if (length(sep)) {
+        row$estimation_status <- "Separation detected; inference invalid"
+        row$detail <- paste("Separating columns:", paste(sep, collapse = ", "))
+        return(row)
+      }
+      fitted <- fit_backend(dat, spec$rhs, d1)
+      comparison <- if (d0$rank) fit_backend(dat, spec$reduced, d0) else NULL
+      row$comparison_loglik <- if (is.null(comparison)) null_loglik(dat) else comparison$ll
+      lr <- 2 * (fitted$ll - row$comparison_loglik)
+      if (lr < -1e-3) stop("Full model likelihood below nested reduced model")
+      row$chi_squared <- max(0, lr); row$ref_df <- df
+      row$log_p <- pchisq(row$chi_squared, df = df, lower.tail = FALSE, log.p = TRUE)
+      row$p_value <- exp(row$log_p)
+      comparison_aic <- if (is.null(comparison)) -2 * row$comparison_loglik else AIC(comparison$fit)
+      row$delta_aic <- comparison_aic - AIC(fitted$fit)
+      # Report scalar effects only for a single-coefficient MAIN specification,
+      # never an arbitrary surviving factor level or a multiplex coefficient.
+      if (d1$rank == 1L && spec$reduced == "1" &&
+          !is.na(spec$variable) && length(all.vars(as.formula(paste("~", spec$rhs)))) == 1L &&
+          (!is.factor(dat[[spec$variable]]) || spec$variable == "status")) {
+        row$coefficient <- unname(fitted$fit$amorem_original_coefficients[1L])
+        row$std_error <- sqrt(fitted$fit$amorem_original_vcov[1L, 1L])
+        row$z_value <- row$coefficient / row$std_error
+      }
+      if (length(d1$dropped)) row$detail <- paste("Aliased/constant design columns removed:",
+        paste(unique(d1$dropped), collapse = ", "))
+    } else {
+      v <- spec$variable; x <- dat[[v]]
+      distinct <- length(unique(x))
+      row$n_informative <- support_count_matrix(within_center(matrix(x,ncol=1L),dat$event_id),dat$event_id)
+      if (distinct < 3L || !row$n_informative) {
+        row$estimation_status <- "Insufficient smooth support"; return(row)
+      }
+      rhs <- sub("s\\(([^,)]+)", paste0("s(\\1, k = ", min(10L, distinct)), spec$rhs)
+      fitted <- fit_backend(dat, rhs)
+      sm <- summary(fitted$fit); st <- sm$s.table[1L, ]
+      row$comparison_loglik <- null_loglik(dat)
+      row$delta_aic <- -2 * row$comparison_loglik - AIC(fitted$fit)
+      row$ref_df <- stat_from(st, "Ref.df")
+      row$chi_squared <- stat_from(st,c("Chi.sq","Chi.squared","Chisq"))
+      row$p_value <- stat_from(st,c("p-value","p.value"))
+      row$test_used <- "mgcv approximate smooth test"
+      row$basis_dimension <- safe_stat(fitted$fit$smooth[[1L]]$bs.dim)
+      row$basis_type <- class(fitted$fit$smooth[[1L]])[1L]
+    }
+    fit <- fitted$fit; sm <- summary(fit)
+    row$edf <- sum(fit$edf)
+    row$residual_deviance <- safe_stat(deviance(fit))
+    row$log_likelihood <- fitted$ll
+    row$likelihood_deviance <- -2 * fitted$ll
+    row$aic <- safe_stat(AIC(fit)); row$bic <- safe_stat(BIC(fit))
+    row$smoothing_criterion <- if (length(sm$method)) as.character(sm$method)[1L] else as.character(fit$method)[1L]
+    row$smoothing_criterion_value <- safe_stat(sm$sp.criterion)
+    # REML is not UBRE. Leave UBRE empty unless actually returned as such.
+    if (grepl("UBRE", row$smoothing_criterion, ignore.case = TRUE)) row$ubre <- row$smoothing_criterion_value
+    else if (!is.null(sm$ubre)) row$ubre <- safe_stat(sm$ubre)
+    if (length(fitted$warnings)) row$detail <- paste(na.omit(c(row$detail, fitted$warnings)), collapse = "; ")
+    if (is.na(row$log_p) && is.finite(row$p_value) && row$p_value > 0) row$log_p <- log(row$p_value)
+        fit$amorem_feature <- spec
+    if (save_fit) saveRDS(fit, file.path(out_dir, paste0("amorem_fit_", feature, ".rds")))
+    row
+  }, error = function(e) {
+    row$estimation_status <- if (grepl("Likelihood validation failed", conditionMessage(e))) "Likelihood validation failed" else
+      if (grepl("Unstable fit", conditionMessage(e))) "Unstable fit" else "Fit failed"
+    row$detail <- conditionMessage(e); row
+  })
+  result
+}
+fit_rows <- lapply(features_to_test, function(feature) {
+  cat("Fitting", feature, "\n"); fit_one(feature)
+})
+individual_rem_results <- left_join(bind_rows(fit_rows), feature_metadata, by = "feature")
+# The feature registry retains the original valid R formula pair (lower-order
+# terms vs added effect). The results table names the actual constant comparator.
+tv_idx <- which(individual_rem_results$time_varying)
+individual_rem_results$reduced[tv_idx] <- paste0(individual_rem_results$rhs[tv_idx], "; all coefficients constant; same ridge")
+individual_rem_results$rhs[tv_idx] <- paste0(individual_rem_results$rhs[tv_idx], "; TV(additional term), k=5")
+individual_rem_status <- individual_rem_results %>% transmute(feature,
+  status = estimation_status, n_rows, n_events, n_controls, n_informative, controls_per_case, message = detail)
+stopifnot(nrow(individual_rem_results) == nrow(feature_metadata),
+  all(individual_rem_results$n_rows == nrow(model_data_k5)),
+  all(individual_rem_results$n_events == n_distinct(model_data_k5$event_id)),
+  all(individual_rem_results$n_controls == sum(model_data_k5$event == 0L)),
+  all(individual_rem_results$controls_per_case == "5"))
+print(table(individual_rem_status$status))
+write.csv(model_data_k5, file.path(out_dir, "amorem_model_data_k5.csv"), row.names = FALSE)
+write.csv(feature_metadata, file.path(out_dir, "amorem_feature_metadata.csv"), row.names = FALSE)
+write.csv(individual_rem_status, file.path(out_dir, "amorem_individual_model_status.csv"), row.names = FALSE)
+# Export transformed modelling values, raw recencies (NA = no qualifying event) and validation.
+for (v in unique(c(temporal_bases, unname(temporal_logs)))) cc_temporal[[v]] <- model_data[[v]]
+write.csv(recency_validation, file.path(out_dir, "amorem_recency_validation.csv"), row.names = FALSE)
+write.csv(indegree_audit, file.path(out_dir, "amorem_indegree_reconciliation.csv"),
+          row.names = FALSE)
+write.csv(cc,
+          file.path(out_dir, "amorem_case_control.csv"),
+          row.names = FALSE)
+write.csv(model_data[, c("event_id", "event", "sender", "receiver", "time", "status", combined_codes)],
+          file.path(out_dir, "amorem_features_endogenous.csv"), row.names = FALSE)
+write.csv(cc_exog,
+          file.path(out_dir, "amorem_features_exogenous.csv"),
+          row.names = FALSE)
+write.csv(appeal_role_audit, file.path(out_dir, "amorem_procedural_role_audit.csv"), row.names = FALSE)
+write.csv(cc_procedural,
+          file.path(out_dir, "amorem_features_procedural.csv"),
+          row.names = FALSE)
+write.csv(model_data[, c("event_id", "event", "sender", "receiver", "time", "status",
+            paste0("receiver_combined_", c("authority", "pagerank", "pagerank_1000", "log_pagerank")))],
+          file.path(out_dir, "amorem_features_centrality.csv"), row.names = FALSE)
+write.csv(cc_temporal,
+          file.path(out_dir, "amorem_features_temporal.csv"),
+          row.names = FALSE)
+write.csv(cc_transitivity %>% dplyr::select(-dplyr::any_of(c("transitive_last_cited_days", "twopath_transitive_last_cited_days"))),
+          file.path(out_dir, "amorem_features_transitivity.csv"),
+          row.names = FALSE)
+write.csv(cc_dyadic,
+          file.path(out_dir, "amorem_features_dyadic.csv"),
+          row.names = FALSE)
+write.csv(model_data,
+          file.path(out_dir, "amorem_features_all.csv"),
+          row.names = FALSE)
+write.csv(individual_rem_results, file.path(out_dir, "amorem_individual_model_results.csv"), row.names = FALSE)
+# Retain the former filename for downstream compatibility; this is now one row per model.
+write.csv(individual_rem_results, file.path(out_dir, "amorem_individual_model_coefficients.csv"), row.names = FALSE)
+# Coefficient-level detail for fitted individual parametric models (compatibility
+# export above remains one row per specification, as in v17). The RDS files
+# below were just written by fit_one() in this run; no prior fits are loaded.
+individual_term_coefficients <- bind_rows(lapply(individual_rem_results$feature[individual_rem_results$estimation_status == "Fitted" & !individual_rem_results$time_varying], function(id) {
+  fit <- readRDS(file.path(out_dir, paste0("amorem_fit_", id, ".rds")))
+  if (is.null(fit$amorem_original_coefficients)) return(NULL)
+  b <- fit$amorem_original_coefficients; se <- sqrt(diag(fit$amorem_original_vcov))
+  data.frame(feature = id, parameter = names(b), estimate = unname(b), std_error = unname(se),
+    p_value = unname(2 * pnorm(-abs(b / se))), log_p = unname(log(2) + pnorm(-abs(b / se), log.p = TRUE)))
+}))
+write.csv(individual_term_coefficients, file.path(out_dir, "amorem_individual_term_coefficients.csv"), row.names = FALSE)
+cat("Saved model/data outputs to", out_dir, "\n")
+```
+
+## 14 · Joint REMs: centrality and foundational specifications
+
+C0–C3 retain the degree/centrality comparisons. F0 is the existing foundational
+model plus both centralities and receiver/sender institution; F1 adds a receiver
+random intercept, J1 adds the six procedural main effects, J2 adds procedural and
+institutional interaction families, and J3 interacts **the complete J2 fixed-effect
+formula** with candidate event type. The latter is equivalent to event-type-specific
+fixed-effect coefficients, not a single scalar multiplication of the predictor.
+
+For F1 and J1–J3, the same receiver-specific effect is shared over appearances
+and over event types, with $u_j\sim N(0,\sigma_R^2)$. The common mean is fixed at
+zero because a common intercept cancels from a choice likelihood. The conditional
+choice probability is proportional to $\exp(x_{ijt}^\top\beta+u_j)$.
+This partially pools receivers, shrinking poorly supported effects towards zero.
+Each model re-estimates the variance and effects; no random draws are hard-coded.
+The candidate event type can vary within choice sets; the sender institution
+alone cannot. Requested but non-identifiable columns are audited, not set to zero.
+
+Models use linear coefficients only. Preserve the v19 conditional-design rank
+and separation audit; outcome-dependent separation exclusions are explicitly
+reported and inference after such screening is exploratory. A large random-effect
+design is more efficiently fitted with sparse coxme; auto mode uses mgcv for smaller
+designs and coxme beyond the dense-design threshold. Set AMOREM_RE_BACKEND to
+"mgcv" or "coxme" to override. Mixed-model Wald p-values are approximate.
+Do not compare REML criteria across different fixed-effect designs, or apply an
+ordinary chi-square LRT to F0 versus F1 (variance boundary).
+
+```{r joint-rems}
+joint_dat <- model_data_k5
+stopifnot(identical(joint_dat$candidate_id, model_data$candidate_id),
+  all(table(joint_dat$event_id) == 6L),
+  all(table(joint_dat$event_id[joint_dat$event == 1L]) == 1L))
+centrality_vars <- c("receiver_combined_log_indegree", "receiver_combined_log_outdegree",
+  "receiver_combined_authority", "receiver_combined_log_pagerank")
+centrality_labels <- c("Log indegree", "Log outdegree", "HITS authority", "Log PageRank")
+centrality_formulas <- list(C0 = centrality_vars[1:2], C1 = centrality_vars[1:3],
+  C2 = centrality_vars[c(1, 2, 4)], C3 = centrality_vars)
+found_blocks <- list(event_type = "status", receiver_institution = "receiver_type",
+  sender_institution = "sender_type", log_indegree = centrality_vars[1],
+  log_outdegree = centrality_vars[2], hits = centrality_vars[3], pagerank = centrality_vars[4],
+  recent_activity = "receiver_combined_incoming_5y", co_citation = "historic_co_citation_count",
+  one_intermediary_count = "transitivity_log_count",
+  two_intermediary_count = "transitivity_twopath_log_count",
+  direct_recency = "last_cited_bounded",
+  one_intermediary_recency = "transitive_last_cited_bounded",
+  two_intermediary_recency = "twopath_transitive_last_cited_bounded")
+block_labels <- c(event_type = "Event type", receiver_institution = "Receiver institution",
+  sender_institution = "Sender institution", log_indegree = "Log indegree",
+  log_outdegree = "Log outdegree", hits = "HITS authority", pagerank = "Log PageRank",
+  recent_activity = "Incoming events (5 years)", co_citation = "Historical co-citation count",
+  one_intermediary_count = "One-intermediary log count",
+  two_intermediary_count = "Two-intermediary log count",
+  direct_recency = "Direct citation recency (bounded)",
+  one_intermediary_recency = "One-intermediary recency (bounded)",
+  two_intermediary_recency = "Two-intermediary recency (bounded)")
+make_rhs <- function(terms) paste(unique(unlist(terms, use.names = FALSE)), collapse = " + ")
+f0_terms <- unlist(found_blocks, use.names = FALSE)
+j1_terms <- c(f0_terms, expand_list(as.list(proc_symbols)))
+j2_families <- lapply(interaction_families[setdiff(names(interaction_families),"event_type")], expand_list)
+j2_terms <- unique(c(j1_terms, unlist(j2_families, use.names = FALSE)))
+j3_rhs <- paste0("status * (", make_rhs(setdiff(j2_terms, "status")), ")")
+found_formulas <- list(F0 = make_rhs(f0_terms), F1 = make_rhs(f0_terms),
+  J1 = make_rhs(j1_terms), J2 = make_rhs(j2_terms), J3 = j3_rhs)
+primary_ids <- names(found_formulas)
+primary_re <- setNames(c(FALSE, TRUE, TRUE, TRUE, TRUE),primary_ids)
+primary_labels <- c("Foundation", "Foundation + receiver random effects",
+  "Procedural main effects", "Procedural and institutional interactions",
+  "Full J2 fixed effects x candidate event type")
+joint_registry <- bind_rows(
+  data.frame(model_id = names(centrality_formulas), family = "Centrality",
+    label = c("Degree only", "Degree + HITS", "Degree + PageRank", "Degree + HITS + PageRank"),
+    rhs = vapply(centrality_formulas, make_rhs, character(1)), random_effect = FALSE),
+  data.frame(model_id = primary_ids, family = "Foundational", label = primary_labels,
+    rhs = unlist(found_formulas, use.names = FALSE), random_effect = unname(primary_re)),
+  bind_rows(lapply(names(found_blocks), function(b) data.frame(model_id=paste0("F0_drop_",b),
+    family="Drop block", label=paste("Without",block_labels[[b]]),
+    rhs=make_rhs(setdiff(f0_terms,found_blocks[[b]])),random_effect=FALSE))),
+  bind_rows(lapply(names(j2_families), function(b) data.frame(model_id=paste0("J2_drop_",b),
+    family="Drop J2 interaction",label=paste("Without",b),
+    rhs=make_rhs(setdiff(j2_terms,j2_families[[b]])),random_effect=TRUE))))
+stopifnot(!anyDuplicated(joint_registry$model_id),
+  all(vapply(seq_len(length(primary_ids)-1L),function(i)
+    all(canonical_terms(found_formulas[[i]]) %in% canonical_terms(found_formulas[[i+1L]])),logical(1))),
+  !any(grepl("s\\(|tv\\(|policy_period",joint_registry$rhs)))
+expected_j3_interactions <- vapply(setdiff(j2_terms,"status"),function(t)
+  paste(sort(c("status",strsplit(t,":",fixed=TRUE)[[1L]])),collapse=":"),character(1))
+stopifnot(all(expected_j3_interactions %in% canonical_terms(j3_rhs)))
+
+check_hierarchy <- function(rhs) {
+  tl <- canonical_terms(rhs)
+  for (t in tl) {
+    vars <- strsplit(t, ":", fixed = TRUE)[[1L]]
+    if (length(vars) > 1L) for (j in seq_len(length(vars) - 1L)) {
+      parents <- combn(vars, j, FUN = function(x) paste(sort(x), collapse = ":"))
+      stopifnot(all(parents %in% tl))
+    }
+  }
+  invisible(TRUE)
+}
+for (rhs in joint_registry$rhs) { validate_sample(joint_dat, rhs); check_hierarchy(rhs) }
+
+
+# v18.2: work with treatment columns, not just formula terms. The ordinary
+# formula hierarchy remains requested even if a parent is aliased or constant.
+# For route/chain refinements we additionally require the corresponding
+# general appeal interaction, at the SAME factor level.
+route_parent <- c(in_route_cjeu_only = "receiver_has_been_appealed",
+  in_route_dual = "receiver_has_been_appealed",
+  receiver_appealed_in_chain = "receiver_has_been_appealed",
+  out_route_gc_only = "receiver_has_appealed",
+  out_route_dual = "receiver_has_appealed",
+  receiver_appeals_in_chain = "receiver_has_appealed")
+parameter_parts <- function(x) strsplit(x, ":", fixed = TRUE)[[1L]]
+parameter_key <- function(x) paste(sort(parameter_parts(x)), collapse = ":")
+parameter_keys <- function(x) vapply(x, parameter_key, character(1), USE.NAMES = FALSE)
+parameter_parents <- function(x) {
+  parts <- parameter_parts(x)
+  if (length(parts) < 2L) return(character())
+  ans <- unlist(lapply(seq_len(length(parts) - 1L), function(j)
+    combn(parts, j, FUN = function(z) paste(sort(z), collapse = ":"))), use.names = FALSE)
+  for (p in intersect(parts, names(route_parent))) {
+    z <- parts; z[z == p] <- unname(route_parent[p])
+    ans <- c(ans, paste(sort(z), collapse = ":"))
+  }
+  unique(ans)
+}
+parameter_order <- function(x) lengths(strsplit(x, ":", fixed = TRUE))
+parameter_detail <- function(x) vapply(strsplit(x, ":", fixed = TRUE), function(z)
+  sum(z %in% names(route_parent)), integer(1))
+# A certificate of separation is a direction b such that every observed-minus-
+# alternative score difference is nonnegative, and at least one is positive.
+# Maximize the sum of these differences subject to |b_j| <= 1. The zero vector
+# is always feasible. A zero optimum implies no separating direction (within
+# solver tolerances). Cut generation avoids passing a huge dense LP to lpSolve.
+# Every positive certificate is checked against ALL candidate comparisons.
+choice_differences <- function(X, dat) {
+  chosen <- which(dat$event == 1L); alt <- which(dat$event == 0L)
+  ci <- chosen[match(dat$event_id[alt], dat$event_id[chosen])]
+  stopifnot(!anyNA(ci))
+  D <- X[ci, , drop = FALSE] - X[alt, , drop = FALSE]
+  if (ncol(D)) D <- sweep(D, 2L, pmax(apply(abs(D), 2L, max), .Machine$double.xmin), "/")
+  D
+}
+separation_certificate <- function(D, max_rounds = 150L) {
+  p <- ncol(D); n <- nrow(D)
+  if (!p) return(list(status = "clear", direction = numeric(), rounds = 0L))
+  obj <- colSums(D); obj <- obj / max(1, abs(obj))
+  if (max(abs(obj)) <= 1e-12) return(list(status = "clear", direction = numeric(), rounds = 0L))
+  active <- sort(unique(c(round(seq(1, n, length.out = min(n, 300L))),
+    apply(D, 2L, which.min), apply(D, 2L, which.max))))
+  for (iteration in seq_len(max_rounds)) {
+    A <- D[active, , drop = FALSE]
+    # b = b_plus - b_minus; each component is bounded by one.
+    sol <- lpSolve::lp("max", c(obj, -obj), rbind(cbind(A, -A), diag(2L * p)),
+      c(rep(">=", nrow(A)), rep("<=", 2L * p)), c(rep(0, nrow(A)), rep(1, 2L * p)))
+    if (sol$status != 0L || !is.finite(sol$objval))
+      return(list(status = paste("LP solver status", sol$status), direction = numeric(), rounds = iteration))
+    # Relaxation optimum is an upper bound on the full problem optimum.
+    if (sol$objval <= 1e-9) return(list(status = "clear", direction = numeric(), rounds = iteration))
+    b <- sol$solution[seq_len(p)] - sol$solution[p + seq_len(p)]
+    margin <- as.vector(D %*% b)
+    if (min(margin) >= -1e-8 && max(margin) > 1e-7) {
+      names(b) <- colnames(D)
+      return(list(status = "separated", direction = b, rounds = iteration,
+        min_margin = min(margin), max_margin = max(margin)))
+    }
+    bad <- which(margin < -1e-8)
+    new <- head(bad[order(margin[bad])], 256L)
+    next_active <- sort(unique(c(active, new)))
+    if (length(next_active) == length(active))
+      return(list(status = "LP certificate numerically inconclusive", direction = numeric(), rounds = iteration))
+    active <- next_active
+  }
+  list(status = "LP cutting-plane iteration limit", direction = numeric(), rounds = max_rounds)
+}
+# Check the solver on tiny examples before the real design screening.
+stopifnot(separation_certificate(matrix(c(-1, 1), ncol = 1))$status == "clear",
+  separation_certificate(matrix(c(0, 1), ncol = 1))$status == "separated",
+  separation_certificate(rbind(c(1, -1), c(-1, 1), c(1, 1)))$status == "separated")
+# Keep a fixed independent basis, preferring the previously selected model,
+# then lower-order and less detailed terms. Never refill an omitted separating
+# direction with an equivalent alias. Parent columns which are constant or
+# exactly represented by the retained space count as present, not as failures.
+fixed_basis <- function(X, dat, parameters) {
+  d <- independent_design(X[, parameters, drop = FALSE], dat$event_id)
+  stopifnot(identical(d$original, parameters))
+  d$dropped <- setdiff(colnames(X), parameters)
+  d
+}
+# A dropped term can have dependent aliases. Recheck that every parent of
+# every retained interaction is still represented by the current design.
+# Use this for the nested fixed-effect spaces of v20.
+represented_columns <- function(D, kept, tol = 1e-8) {
+  if (!length(kept)) return(colnames(D)[colSums(abs(D)) == 0])
+  Q <- qr(D[, kept, drop = FALSE], tol = 1e-9)
+  residual <- qr.resid(Q, D)
+  colnames(D)[sqrt(colSums(residual^2)) <= tol * pmax(1, sqrt(colSums(D^2)))]
+}
+# Audit reasons are keyed by canonical treatment-column name to survive R's
+# ordering of formula interactions between nested specifications.
+screen_primary <- function(spec, previous = NULL, dat = joint_dat) {
+  X <- formula_matrix(spec$rhs, dat); nm <- colnames(X); key <- parameter_keys(nm)
+  stopifnot(!anyDuplicated(key))
+  D <- choice_differences(X, dat)
+  old <- if (is.null(previous)) character() else previous$parameters
+  protected <- nm[match(parameter_keys(old), key)]
+  stopifnot(!anyNA(protected))
+  blocked <- if (is.null(previous)) setNames(character(), character()) else previous$blocked
+  add_block <- function(p, why) {
+    k <- parameter_key(p)
+    if (!k %in% names(blocked)) blocked[k] <<- why
+  }
+  steps <- data.frame(model_id = character(), iteration = integer(), action = character(),
+    parameter = character(), detail = character(), stringsAsFactors = FALSE)
+  add_step <- function(action, p, why, it = 0L) {
+    steps <<- rbind(steps, data.frame(model_id = spec$model_id, iteration = it,
+      action = action, parameter = p, detail = why, stringsAsFactors = FALSE))
+  }
+  # First omit one-column separation on the raw design (including aliases).
+  # Process simple parents first; do not automatically discard an entire factor.
+  priority <- order(parameter_order(nm), parameter_detail(nm), seq_along(nm))
+  eligible <- setdiff(nm[priority], protected)
+  for (p in eligible) {
+    k <- parameter_key(p)
+    if (k %in% names(blocked)) next
+    missing <- intersect(parameter_parents(p), names(blocked))
+    if (length(missing)) {
+      why <- paste("Excluded: required parent screened out:", paste(missing, collapse = ", "))
+      add_block(p, why); add_step("Hierarchy exclusion", p, why); next
+    }
+    z <- D[, p]
+    if ((all(z >= -1e-10) && any(z > 1e-10)) || (all(z <= 1e-10) && any(z < -1e-10))) {
+      why <- "Excluded: one-column separating direction"
+      add_block(p, why); add_step("Individual separation", p, why)
+    }
+  }
+  allowed <- c(protected, eligible[!parameter_keys(eligible) %in% names(blocked)])
+  kept <- independent_design(X[, allowed, drop = FALSE], dat$event_id)$original
+  stopifnot(identical(head(kept, length(protected)), protected))
+  # Propagate exclusions to higher-order children, including children of an
+  # alias that ceased to be estimable after its equivalent basis was removed.
+  enforce_parents <- function(kept) {
+    repeat {
+      represented <- parameter_keys(represented_columns(D, kept))
+      bad <- setdiff(kept, protected)
+      bad <- bad[vapply(bad, function(p) {
+        par <- intersect(parameter_parents(p), key)
+        any(par %in% names(blocked) | !par %in% represented)
+      }, logical(1))]
+      if (!length(bad)) return(kept)
+      for (p in bad) {
+        par <- intersect(parameter_parents(p), key)
+        missing <- par[par %in% names(blocked) | !par %in% represented]
+        why <- paste("Excluded: required parent not represented:", paste(missing, collapse = ", "))
+        add_block(p, why); add_step("Hierarchy exclusion", p, why)
+      }
+      kept <- setdiff(kept, bad)
+    }
+  }
+  kept <- enforce_parents(kept)
+  # The remaining separating direction may involve a combination of multiple
+  # columns, even if none separates individually. Remove ONE eligible term
+  # from the certificate: prefer higher-order, detailed, sparse interactions.
+  # Lower model columns are protected. No p-values are used for screening.
+  for (iteration in seq_len(length(kept) + 1L)) {
+    cert <- separation_certificate(D[, kept, drop = FALSE])
+    if (cert$status != "separated") break
+    active <- names(cert$direction)[abs(cert$direction) > 1e-6]
+    candidates <- setdiff(active, protected)
+    if (!length(candidates)) {
+      cert$status <- "Separation in protected lower-model space; not automatically changed"
+      break
+    }
+    support <- colSums(D[, candidates, drop = FALSE] != 0)
+    dual <- grepl("_dual", candidates, fixed = TRUE)
+    p <- candidates[order(-parameter_order(candidates), -as.integer(dual),
+      -parameter_detail(candidates), support, match(candidates, nm))][1L]
+    certificate_text <- paste(sprintf("%+.6g * %s", cert$direction[active], active), collapse = " ")
+    why <- paste("Excluded: joint separating direction; certificate (scaled differences):", certificate_text)
+    add_block(p, why); add_step("Joint separation", p, why, iteration)
+    kept <- enforce_parents(setdiff(kept, p))
+  }
+  stopifnot(all(protected %in% kept))
+  # Track all requested nonconstant columns no longer in the fitted space,
+  # including aliases of omitted columns; do not quietly restore separating directions.
+  represented <- represented_columns(D, kept)
+  for (p in setdiff(nm, represented)) if (!parameter_key(p) %in% names(blocked)) {
+    why <- "Excluded: not represented after separation/hierarchy screening"
+    add_block(p, why); add_step("Excluded alias", p, why)
+  }
+  list(parameters = kept, blocked = blocked, steps = steps, status = cert$status)
+}
+
+# Preserve a nested independent basis across the primary progression.
+# F1 uses exactly the F0 fixed basis; each mixed model re-estimates its receiver variance.
+primary_screen <- list()
+for (i in seq_along(primary_ids)) {
+  id <- primary_ids[i]
+  spec <- joint_registry[joint_registry$model_id==id,,drop=FALSE]
+  prev <- if(i==1L) NULL else primary_screen[[primary_ids[i-1L]]]
+  primary_screen[[id]] <- if(id=="F1") prev else screen_primary(spec,prev)
+  if(id=="F1") primary_screen[[id]]$steps <- prev$steps[0,,drop=FALSE]
+  if(!is.null(prev) && prev$status!="clear")
+    primary_screen[[id]]$status <- paste("Previous model screening unresolved:",prev$status)
+  cat("Screened",id,length(primary_screen[[id]]$parameters),primary_screen[[id]]$status,"\n")
+}
+centrality_screen <- setNames(lapply(names(centrality_formulas),function(id) {
+  spec <- joint_registry[joint_registry$model_id==id,,drop=FALSE]
+  screen_primary(spec)
+}),names(centrality_formulas))
+all_screens <- c(primary_screen,centrality_screen)
+screening_steps <- bind_rows(lapply(all_screens,`[[`,"steps"))
+write.csv(screening_steps,file.path(out_dir,"amorem_joint_screening_steps.csv"),row.names=FALSE)
+actual_designs <- setNames(vector("list",nrow(joint_registry)),joint_registry$model_id)
+for(i in seq_len(nrow(joint_registry))) {
+  spec <- joint_registry[i,,drop=FALSE]; id <- spec$model_id
+  X <- formula_matrix(spec$rhs,joint_dat); nm <- colnames(X)
+  if(id %in% names(all_screens)) info <- all_screens[[id]]
+  else info <- primary_screen[[sub("_drop_.*$","",id)]]
+  stopifnot(!is.null(info))
+  keep <- match(parameter_keys(info$parameters),parameter_keys(nm))
+  parameters <- nm[keep[!is.na(keep)]]
+  d <- fixed_basis(X,joint_dat,parameters)
+  actual_designs[[id]] <- list(parameters=d$original,status=info$status,blocked=info$blocked)
+}
+stopifnot(identical(actual_designs$F0$parameters,actual_designs$F1$parameters))
+joint_registry$retained_parameters <- vapply(actual_designs,function(x) paste(x$parameters,collapse=" + "),character(1))
+joint_registry$screening_status <- vapply(actual_designs,`[[`,character(1),"status")
+design_audit <- function(X, d, dat, term_map, spec, screened = NULL) {
+  Z <- within_center(X, dat$event_id)
+  scale <- sqrt(colMeans(Z^2))
+  raw_scale <- apply(abs(X), 2L, max)
+  zero <- raw_scale == 0
+  constant <- scale <= 1e-9 * pmax(raw_scale, .Machine$double.xmin)
+  kept <- colnames(X) %in% d$original
+  reason <- ifelse(kept, "Retained basis", ifelse(zero, "Structural zero / no observed support",
+    ifelse(constant, "Constant within choice sets", "Linearly dependent within choice sets")))
+  screening_reason <- rep(NA_character_, ncol(X))
+  if (!is.null(screened) && length(screened$blocked)) {
+    screening_reason <- unname(screened$blocked[parameter_keys(colnames(X))])
+    excluded <- !kept & !is.na(screening_reason)
+    reason[excluded] <- ifelse(grepl("parent", screening_reason[excluded]), "Excluded: hierarchy",
+      ifelse(grepl("separating direction", screening_reason[excluded]), "Excluded: separation", "Excluded: screened alias"))
+  }
+  # Express only genuine aliases in the retained original-scale centered basis.
+  relation <- rep(NA_character_, ncol(X))
+  aliased <- which(!kept & !constant & is.na(screening_reason))
+  if (length(aliased) && d$rank) {
+    mapping <- qr.coef(qr(d$X), Z[, aliased, drop = FALSE]) / d$scale
+    for (k in seq_along(aliased)) {
+      a <- mapping[, k]; ix <- which(abs(a) > 1e-8)
+      relation[aliased[k]] <- paste(sprintf("%+.6g * %s", a[ix], d$original[ix]), collapse = " ")
+    }
+  }
+  # A one-column separating direction is sufficient to establish a boundary
+  # likelihood; this screen is not a complete multivariate separation test.
+  chosen <- which(dat$event == 1L)
+  alt <- which(dat$event == 0L)
+  chosen_idx <- chosen[match(dat$event_id[alt], dat$event_id[chosen])]
+  separation <- vapply(seq_len(ncol(X)), function(j) {
+    dif <- X[chosen_idx, j] - X[alt, j]
+    tol <- 1e-10 * max(abs(dif), .Machine$double.xmin)
+    if (all(dif >= -tol) && any(dif > tol)) return("Positive separating direction")
+    if (all(dif <= tol) && any(dif < -tol)) return("Negative separating direction")
+    ""
+  }, character(1))
+  data.frame(model_id = spec$model_id, term = unname(term_map[colnames(X)]),
+    parameter = colnames(X), design_status = reason, alias_relation = relation,
+    observed_nonzero = colSums(X[dat$event == 1L, , drop = FALSE] != 0),
+    control_nonzero = colSums(X[dat$event == 0L, , drop = FALSE] != 0),
+    within_sd = scale, separation = separation, screening_reason = screening_reason, stringsAsFactors = FALSE)
+}
+# Select one backend for all mixed models, so comparisons use the same objective.
+joint_dat$receiver_re <- factor(joint_dat$receiver)
+re_backend <- tolower(Sys.getenv("AMOREM_RE_BACKEND", "auto"))
+stopifnot(re_backend %in% c("auto","mgcv","coxme"))
+if (re_backend == "auto") {
+  re_backend <- if (nlevels(joint_dat$receiver_re) <= 400L &&
+    nrow(joint_dat)*nlevels(joint_dat$receiver_re) <= 2e7) "mgcv" else "coxme"
+}
+if (re_backend == "coxme" && !requireNamespace("coxme", quietly=TRUE))
+  stop("Large receiver design selected coxme. Install.packages('coxme'), then rerun (or explicitly set AMOREM_RE_BACKEND=mgcv).")
+cat("Mixed-model backend:", re_backend, "; receivers:", nlevels(joint_dat$receiver_re), "\n")
+
+fit_mixed_backend <- function(dat, d, backend = re_backend) {
+  fd <- as.data.frame(d$X)
+  fd$event <- dat$event
+  fd$surv_time <- 1
+  fd$stratum_id <- match(dat$event_id, unique(dat$event_id))
+  fd$receiver_re <- droplevels(factor(dat$receiver))
+  fn <- colnames(d$X)
+  rhs <- paste(fn, collapse = " + ")
+  warnings <- character()
+  collect <- function(w) {
+    warnings <<- c(warnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }
+  if (backend == "mgcv") {
+    form <- as.formula(paste("cbind(surv_time, stratum_id) ~",rhs,"+ s(receiver_re, bs='re')"))
+    fit <- withCallingHandlers(mgcv::gam(form,family=mgcv::cox.ph(),weights=event,
+      method="REML",data=fd,na.action=na.fail), warning=collect)
+    if (isFALSE(fit$converged) || (!is.null(fit$outer.info$conv) &&
+        !grepl("full convergence",fit$outer.info$conv,ignore.case=TRUE))) stop("Mixed GAM did not converge")
+    fixed <- coef(fit)[fn]
+    V <- vcov(fit)[fn,fn,drop=FALSE]
+    sm <- fit$smooth[[1L]]
+    u <- setNames(unname(coef(fit)[sm$first.para:sm$last.para]),levels(fd$receiver_re))
+    vc <- mgcv::gam.vcomp(fit)
+    if (is.list(vc) && !is.matrix(vc)) vc <- vc$vc
+    sd_re <- if (is.matrix(vc)) as.numeric(vc[sm$label,"std.dev"]) else unname(vc[sm$label])
+    edf <- sum(fit$edf)
+    conditional_ll <- as.numeric(logLik(fit))
+    integrated_ll <- integrated_df <- NA_real_
+    eta_ref <- as.numeric(predict(fit,newdata=fd,type="link"))
+    residual_deviance <- safe_stat(deviance(fit))
+    criterion <- "REML (variance component)"
+    criterion_value <- safe_stat(summary(fit)$sp.criterion)
+  } else {
+    form <- as.formula(paste("Surv(surv_time, event) ~",rhs,
+      "+ strata(stratum_id) + (1 | receiver_re)"))
+    fit <- withCallingHandlers(coxme::coxme(form, data=fd, ties="breslow",
+      na.action=na.fail), warning=collect)
+    fixed <- coxme::fixef(fit)[fn]
+    V <- vcov(fit)[fn,fn,drop=FALSE]
+    u <- coxme::ranef(fit)[[1L]]
+    if (is.null(names(u))) stop("Cannot map coxme random effects to receiver IDs")
+    sd_re <- sqrt(as.numeric(coxme::VarCorr(fit)[[1L]])[1L])
+    cl <- logLik(fit,type="penalized")
+    il <- logLik(fit,type="integrated")
+    conditional_ll <- as.numeric(cl); edf <- as.numeric(attr(cl,"df"))
+    integrated_ll <- as.numeric(il); integrated_df <- as.numeric(attr(il,"df"))
+    eta_ref <- as.numeric(fit$linear.predictor)
+    residual_deviance <- NA_real_ # not a comparable mgcv residual deviance
+    criterion <- "Laplace integrated partial likelihood"
+    criterion_value <- integrated_ll
+  }
+  if (any(grepl("not converg|did not converg|iteration limit|step fail|infinite|not positive definite",
+      warnings,ignore.case=TRUE))) stop("Mixed model instability: ",paste(warnings,collapse="; "))
+  stopifnot(length(fixed)==d$rank,all(is.finite(fixed)),all(is.finite(V)),
+    all(diag(V)>0),length(sd_re)==1L,is.finite(sd_re),sd_re>=0,
+    setequal(names(u),levels(fd$receiver_re)),all(is.finite(u)),is.finite(edf))
+  eta <- drop(d$X %*% fixed) + unname(u[as.character(fd$receiver_re)])
+  ll <- choice_loglik(eta,dat$event,dat$event_id)
+  # This check reconstructs the conditional (unpenalised given u) likelihood.
+  stopifnot(is.finite(ll),abs(ll-conditional_ll)<1e-3)
+  if (length(eta_ref)==nrow(dat)) stopifnot(abs(choice_loglik(eta_ref,dat$event,dat$event_id)-ll)<1e-3)
+  fit$amorem_original_coefficients <- setNames(unname(fixed)/d$scale,d$original)
+  fit$amorem_original_vcov <- V / outer(d$scale,d$scale)
+  dimnames(fit$amorem_original_vcov) <- list(d$original,d$original)
+  fit$amorem_receiver_effects <- u
+  fit$amorem_receiver_sd <- sd_re
+  list(fit=fit,ll=ll,edf=edf,integrated_ll=integrated_ll,integrated_df=integrated_df,
+    warnings=warnings,receiver_sd=sd_re,receiver_effects=u,criterion=criterion,
+    criterion_value=criterion_value,residual_deviance=residual_deviance)
+}
+
+# Validate the random-effect implementation on a synthetic repeated-receiver design.
+# Draw six distinct alternatives per set; repeatedly use the same receiver IDs.
+mixed_smoke <- function() {
+  set.seed(92620)
+  ns <- 160L; nr <- 12L
+  rx <- rnorm(nr,sd=.8); z <- rnorm(ns*6L)
+  rr <- unlist(replicate(ns,sample(seq_len(nr),6L),simplify=FALSE))
+  ii <- rep(seq_len(ns),each=6L); event <- integer(length(ii))
+  for (idx in split(seq_along(ii),ii)) {
+    lp <- .6*z[idx]+rx[rr[idx]]
+    event[sample(idx,1L,prob=exp(lp-max(lp)))] <- 1L
+  }
+  dat <- data.frame(event_id=ii,event=event,receiver=as.character(rr))
+  x <- matrix(z,ncol=1L,dimnames=list(NULL,"test_covariate"))
+  d <- independent_design(x,ii)
+  f <- fit_mixed_backend(dat,d,re_backend)
+  stopifnot(length(f$receiver_effects)==nr,is.finite(f$ll),length(f$fit$amorem_original_coefficients)==1L)
+  cat("Repeated-receiver mixed likelihood smoke test passed.\n")
+}
+# Preserve the exact v19 sampling RNG state for reproducibility.
+old_seed <- .Random.seed
+mixed_smoke()
+.Random.seed <- old_seed
+
+# Compare fits and output original-scale coefficients, design audit, and RE estimates.
+fit_joint <- function(spec, dat=joint_dat) {
+  id <- spec$model_id
+  info <- actual_designs[[id]]
+  form <- as.formula(paste("~",spec$rhs))
+  mm <- model.matrix(form,data=dat)
+  keep <- colnames(mm)!="(Intercept)"
+  X <- mm[,keep,drop=FALSE]
+  term_map <- setNames(attr(terms(form),"term.labels")[attr(mm,"assign")[keep]],colnames(X))
+  d <- fixed_basis(X,dat,info$parameters)
+  # Audit every primary and reduced model, including non-estimated parameters.
+  audit <- design_audit(X,d,dat,term_map,spec,info)
+  row <- data.frame(model_id=id,family=spec$family,label=spec$label,rhs=spec$rhs,
+    random_effect=spec$random_effect,n_events=n_distinct(dat$event_id),n_controls=sum(dat$event==0L),
+    n_rows=nrow(dat),controls_per_case=control_range(dat),
+    n_informative=support_count_matrix(d$X,dat$event_id),design_rank=d$rank,edf=NA_real_,
+    log_likelihood=NA_real_,likelihood_deviance=NA_real_,residual_deviance=NA_real_,
+    aic=NA_real_,bic=NA_real_,integrated_loglik=NA_real_,integrated_aic=NA_real_,integrated_bic=NA_real_,
+    receiver_sd=NA_real_,receiver_variance=NA_real_,receiver_count=if(spec$random_effect) nlevels(dat$receiver_re) else 0L,
+    estimation_method=if(spec$random_effect) re_backend else "mgcv",
+    smoothing_criterion=NA_character_,criterion_value=NA_real_,estimation_status="Fitted",detail=NA_character_)
+  coefficients <- data.frame(model_id=id,family=spec$family,term=audit$term,parameter=audit$parameter,
+    estimate=NA_real_,std_error=NA_real_,z=NA_real_,p_value=NA_real_,log_p=NA_real_,
+    status=audit$design_status,
+    reference=vapply(audit$term,function(t) {
+      vars <- strsplit(t,":",fixed=TRUE)[[1L]]
+      refs <- vars[vapply(vars,function(v) is.factor(dat[[v]]),logical(1))]
+      paste(vapply(refs,function(v) paste0(v," = ",levels(dat[[v]])[1L]),character(1)),collapse="; ")
+    },character(1)),stringsAsFactors=FALSE)
+  covariance <- data.frame(model_id=character(),parameter_1=character(),parameter_2=character(),covariance=numeric())
+  re_effects <- data.frame(model_id=character(),receiver=character(),random_intercept=numeric(),rate_multiplier=numeric())
+  tryCatch({
+    if (info$status!="clear") stop("Design separation screening unresolved: ",info$status)
+    if (!d$rank) stop("No identifiable fixed-effect design columns")
+    if (length(separating_columns(X[,d$original,drop=FALSE],dat))) stop("Separation remains in fixed-effect basis")
+    if (spec$random_effect) {
+      f <- fit_mixed_backend(dat,d)
+      row$receiver_sd <- f$receiver_sd; row$receiver_variance <- f$receiver_sd^2
+      row$integrated_loglik <- f$integrated_ll
+      if (is.finite(f$integrated_ll)) {
+        row$integrated_aic <- -2*f$integrated_ll + 2*f$integrated_df
+        row$integrated_bic <- -2*f$integrated_ll + log(row$n_events)*f$integrated_df
+      }
+      re_effects <- data.frame(model_id=id,receiver=names(f$receiver_effects),
+        random_intercept=as.numeric(f$receiver_effects),rate_multiplier=exp(as.numeric(f$receiver_effects)))
+      row$edf <- f$edf; row$residual_deviance <- f$residual_deviance
+      row$smoothing_criterion <- f$criterion; row$criterion_value <- f$criterion_value
+    } else {
+      f <- fit_backend(dat,spec$rhs,d)
+      row$edf <- d$rank
+      row$residual_deviance <- safe_stat(deviance(f$fit))
+      row$smoothing_criterion <- "Unpenalised conditional partial likelihood"
+      row$integrated_loglik <- f$ll
+      row$integrated_aic <- -2*f$ll+2*d$rank
+      row$integrated_bic <- -2*f$ll+log(row$n_events)*d$rank
+    }
+    fit <- f$fit
+    row$log_likelihood <- f$ll; row$likelihood_deviance <- -2*f$ll
+    # Conditional IC measures use effective degrees of freedom and are descriptive
+    # for mixed fits; integrated IC is reported separately, never substituted silently.
+    row$aic <- -2*f$ll+2*row$edf
+    row$bic <- -2*f$ll+log(row$n_events)*row$edf
+    b <- fit$amorem_original_coefficients
+    V <- fit$amorem_original_vcov
+    se <- sqrt(diag(V)); ix <- match(names(b),coefficients$parameter)
+    stopifnot(!anyNA(ix),length(b)==d$rank,all(is.finite(b)),all(is.finite(se)),all(se>0))
+    coefficients$estimate[ix] <- unname(b); coefficients$std_error[ix] <- unname(se)
+    coefficients$z[ix] <- unname(b/se)
+    coefficients$p_value[ix] <- unname(2*pnorm(-abs(b/se)))
+    coefficients$log_p[ix] <- unname(log(2)+pnorm(-abs(b/se),log.p=TRUE))
+    coefficients$status[ix] <- "Estimated"
+    covariance <- data.frame(model_id=id,parameter_1=rep(names(b),times=length(b)),
+      parameter_2=rep(names(b),each=length(b)),covariance=as.vector(V))
+    fit$amorem_joint_spec <- spec
+    fit$amorem_design <- list(original=d$original,scale=d$scale,dropped=d$dropped,centered_within_choice_set=TRUE)
+    if (spec$family %in% c("Centrality","Foundational"))
+      saveRDS(fit,file.path(out_dir,paste0("amorem_joint_fit_",id,".rds")))
+    row$detail <- paste(c(if(length(d$dropped)) paste("See audit for",length(d$dropped),"omitted columns"),f$warnings),collapse="; ")
+    list(row=row,coefficients=coefficients,audit=audit,covariance=covariance,re_effects=re_effects)
+  },error=function(e) {
+    row$estimation_status <- "Fit failed"; row$detail <- conditionMessage(e)
+    coefficients$status[coefficients$status %in% c("Retained basis","Estimated")] <- "Fit failed"
+    coefficients[,c("estimate","std_error","z","p_value","log_p")] <- NA_real_
+    row[,c("log_likelihood","likelihood_deviance","aic","bic","integrated_loglik","integrated_aic",
+      "integrated_bic","receiver_sd","receiver_variance")] <- NA_real_
+    list(row=row,coefficients=coefficients,audit=audit,covariance=covariance[0,],re_effects=re_effects[0,])
+  })
+}
+joint_fits <- lapply(seq_len(nrow(joint_registry)),function(i) {
+  spec <- joint_registry[i,,drop=FALSE]
+  cat("Fitting joint model",spec$model_id,"\n")
+  fit_joint(spec)
+})
+joint_results <- bind_rows(lapply(joint_fits,`[[`,"row"))
+joint_coefficients <- bind_rows(lapply(joint_fits,`[[`,"coefficients"))
+joint_design_audit <- bind_rows(lapply(joint_fits,`[[`,"audit"))
+joint_covariance <- bind_rows(lapply(joint_fits,`[[`,"covariance"))
+receiver_effects <- bind_rows(lapply(joint_fits,`[[`,"re_effects"))
+receiver_variance <- joint_results %>% filter(model_id %in% primary_ids) %>%
+  select(model_id,random_effect,receiver_count,receiver_sd,receiver_variance,estimation_method,estimation_status)
+stopifnot(nrow(joint_results)==nrow(joint_registry),all(joint_results$n_rows==nrow(joint_dat)),
+  all(joint_results$n_events==n_distinct(joint_dat$event_id)))
+print(joint_results[,c("model_id","design_rank","receiver_sd","aic","estimation_status","detail")])
+if(any(joint_results$estimation_status!="Fitted")) warning("Some joint fits failed; inspect joint model status, design audit and screening steps.")
+write.csv(receiver_effects,file.path(out_dir,"amorem_receiver_random_effects.csv"),row.names=FALSE)
+write.csv(receiver_variance,file.path(out_dir,"amorem_receiver_variance_components.csv"),row.names=FALSE)
+# Verify actual nested fixed-effect spaces, not just requested formulas.
+compare_joint <- function(reduced_id,full_id,feature,group) {
+  a <- joint_results[match(reduced_id,joint_results$model_id),]
+  b <- joint_results[match(full_id,joint_results$model_id),]
+  x <- formula_matrix(a$rhs,joint_dat)[,actual_designs[[reduced_id]]$parameters,drop=FALSE]
+  y <- formula_matrix(b$rhs,joint_dat)[,actual_designs[[full_id]]$parameters,drop=FALSE]
+  dy <- independent_design(y,joint_dat$event_id)$rank
+  nested <- independent_design(cbind(y,x),joint_dat$event_id)$rank==dy
+  fitted <- a$estimation_status=="Fitted" && b$estimation_status=="Fitted"
+  df <- b$design_rank-a$design_rank
+  delta <- 2*(b$log_likelihood-a$log_likelihood)
+  lr <- p <- NA_real_
+  test <- "Descriptive only (mixed likelihood / effective DF; boundary at zero RE variance)"
+  if (!fitted) test <- "One or both models not fitted"
+  else if (!nested) test <- "Actual fixed-effect spaces not nested"
+  else if (!a$random_effect && !b$random_effect) {
+    test <- "Nested conditional LR (exploratory after separation screening)"
+    if (df>0 && delta>=-1e-3) {lr <- max(0,delta); p <- pchisq(lr,df,lower.tail=FALSE)}
+    else if (df==0) test <- "Equivalent fixed-effect rank; no additional estimable direction"
+    else test <- "Unexpected likelihood/rank ordering; investigate"
+  }
+  data.frame(group=group,feature=feature,reduced=reduced_id,full=full_id,
+    nested=nested,reduced_rank=a$design_rank,full_rank=b$design_rank,df=df,
+    reduced_loglik=a$log_likelihood,full_loglik=b$log_likelihood,
+    delta_deviance=delta,delta_aic=a$aic-b$aic,delta_bic=a$bic-b$bic,
+    delta_integrated_aic=a$integrated_aic-b$integrated_aic,delta_integrated_bic=a$integrated_bic-b$integrated_bic,
+    lr=lr,p_value=p,comparison_status=test)
+}
+centrality_comparison <- bind_rows(compare_joint("C0","C1","HITS","Centrality"),
+  compare_joint("C0","C2","PageRank","Centrality"),compare_joint("C0","C3","HITS + PageRank","Centrality"),
+  compare_joint("C1","C3","PageRank conditional on HITS","Centrality"),
+  compare_joint("C2","C3","HITS conditional on PageRank","Centrality"))
+foundational_comparison <- bind_rows(
+  compare_joint("F0","F1","Receiver random effects","Model progression"),
+  compare_joint("F1","J1","Procedural main effects","Model progression"),
+  compare_joint("J1","J2","Institutional/procedural interactions","Model progression"),
+  compare_joint("J2","J3","Full event-type interaction","Model progression"),
+  bind_rows(lapply(names(found_blocks),function(b) compare_joint(paste0("F0_drop_",b),"F0",block_labels[[b]],"Drop complete block"))),
+  bind_rows(lapply(names(j2_families),function(b) compare_joint(paste0("J2_drop_",b),"J2",b,"Drop J2 interaction"))))
+all_terms <- unique(unlist(lapply(found_formulas,canonical_terms),use.names=FALSE))
+foundational_matrix <- data.frame(Feature=all_terms)
+for(id in primary_ids) {
+  a <- joint_design_audit[joint_design_audit$model_id==id,,drop=FALSE]
+  key <- vapply(a$term,parameter_key,character(1))
+  foundational_matrix[[id]] <- vapply(all_terms,function(t){
+    if(!t %in% canonical_terms(found_formulas[[id]])) return("No")
+    z <- a$design_status[key==t]; k <- sum(z=="Retained basis")
+    if (!length(z)) return("Requested; no design column")
+    if(k==length(z)) "Retained" else if(k>0L) "Partial; see audit" else paste(unique(z),collapse="; ")
+  },character(1))
+}
+foundational_matrix <- bind_rows(foundational_matrix,data.frame(Feature="Receiver random intercept",
+  F0="No",F1="Yes",J1="Yes",J2="Yes",J3="Yes"))
+exports <- list(amorem_joint_model_registry=joint_registry,amorem_joint_model_results=joint_results,
+  amorem_joint_model_coefficients=joint_coefficients,amorem_joint_design_audit=joint_design_audit,
+  amorem_joint_model_covariance=joint_covariance,amorem_foundational_specification_matrix=foundational_matrix,
+  amorem_centrality_comparison=centrality_comparison,amorem_foundational_comparison=foundational_comparison)
+for(nm in names(exports)) write.csv(exports[[nm]],file.path(out_dir,paste0(nm,".csv")),row.names=FALSE)
+
+# Preserve individual time-varying outputs; there are no joint TV fits in v20.
+tv_curves <- bind_rows(tv_curve_schema,bind_rows(tv_records$curves))
+tv_effects <- bind_rows(tv_effect_schema,bind_rows(tv_records$effects))
+tv_design_audit <- bind_rows(tv_audit_schema,bind_rows(tv_records$audit))
+tv_comparisons <- bind_rows(data.frame(model_id=character(),constant_loglik=numeric(),varying_loglik=numeric(),
+  constant_aic=numeric(),varying_aic=numeric(),delta_aic=numeric(),variation_p=numeric()),bind_rows(tv_records$comparisons))
+write.csv(tv_curves,file.path(out_dir,"amorem_tv_coefficient_curves.csv"),row.names=FALSE)
+write.csv(tv_effects,file.path(out_dir,"amorem_tv_effect_tests.csv"),row.names=FALSE)
+write.csv(tv_design_audit,file.path(out_dir,"amorem_tv_expanded_design_audit.csv"),row.names=FALSE)
+write.csv(tv_comparisons,file.path(out_dir,"amorem_tv_model_comparisons.csv"),row.names=FALSE)
+# Separate curve plots; mark one-sided/no-informative years explicitly.
+tv_plot_dir <- file.path(out_dir,"time_varying_curves"); dir.create(tv_plot_dir,showWarnings=FALSE)
+plot_tv <- function(z,path) {
+  grDevices::png(path,width=1200,height=750,res=120); on.exit(grDevices::dev.off())
+  plot(z$calendar_year,z$estimate,type="n",ylim=range(c(0,z$lower,z$upper),finite=TRUE),
+    xlab="Calendar year",ylab="Log relative event rate coefficient",main=paste(strwrap(paste(z$model_id[1],z$parameter[1]),75),collapse="\n"))
+  polygon(c(z$calendar_year,rev(z$calendar_year)),c(z$lower,rev(z$upper)),col="#DCE7F1",border=NA)
+  abline(h=0,lty=2,col="grey60"); lines(z$calendar_year,z$estimate,lwd=2,col="#245D80")
+  bad <- z$support!="Both groups represented"; points(z$calendar_year[bad],z$estimate[bad],pch=4,col="#A44A26")
+  legend("topright",c("Conditional 95% interval","One-sided / no informative support"),fill=c("#DCE7F1",NA),pch=c(NA,4),bty="n",cex=.8)
+}
+if(nrow(tv_curves)) {
+  groups <- split(tv_curves,interaction(tv_curves$model_id,tv_curves$parameter,drop=TRUE))
+  manifest <- bind_rows(lapply(seq_along(groups),function(i){z<-groups[[i]]; file<-sprintf("curve_%04d.png",i)
+    plot_tv(z,file.path(tv_plot_dir,file));data.frame(model_id=z$model_id[1],parameter=z$parameter[1],file=file)}))
+  write.csv(manifest,file.path(tv_plot_dir,"manifest.csv"),row.names=FALSE)
+}
+
+
+```
+
+## 14.1 · Centrality correlations and distributions
+
+All correlations use the four actual modelling covariates. The unit of observation
+matters. With T choice sets and six candidates per set, the pooled and within matrices
+use 6T rows (one event and five sampled alternatives per set); the between and
+events-only matrices use T rows. These are descriptive associations in the sampled
+risk sets, not correlations over unique documents.
+
+- Pooled: Pearson correlation of original columns X, including all candidates.
+- Within: subtract the mean of each column within its choice set, then calculate
+  Pearson correlation on the entire centred matrix (not the mean of per-set correlations).
+- Between: average each covariate over the six candidates separately for each choice
+  set, then correlate those T means. This measures variation across choice sets.
+- Events only: filter to selected receivers (event = 1) and correlate their original
+  values; this describes selected receiver characteristics, not risk-set collinearity.
+
+For example, if two choice sets have X=(1,2,3), Y=(3,2,1), and X=(8,9,10),
+Y=(10,9,8), the pooled correlation is positive (0.897), the centred correlation
+is -1 and the correlation of the two set means is +1. Event-only correlation depends
+on which candidate was selected in each set. With one event per choice set, centring
+only selected rows would give zero for every row and the correlation would be undefined.
+A high within correlation is more relevant to the conditional choice design than a
+high pooled correlation, although full rank and multivariable diagnostics are still needed.
+
+```{r centrality-analysis, fig.width=12, fig.height=8}
+centrality_X <- as.matrix(joint_dat[,centrality_vars,drop=FALSE])
+colnames(centrality_X) <- centrality_labels
+g <- match(joint_dat$event_id,unique(joint_dat$event_id))
+centrality_Z <- within_center(centrality_X,joint_dat$event_id)
+centrality_B <- rowsum(centrality_X,g,reorder=FALSE)/tabulate(g)
+centrality_E <- centrality_X[joint_dat$event==1L,,drop=FALSE]
+stopifnot(nrow(centrality_B)==nrow(centrality_E),
+  nrow(centrality_X)==6L*nrow(centrality_B),max(abs(colSums(centrality_Z)))<1e-6)
+cor_inputs <- list(Pooled=centrality_X,Within=centrality_Z,Between=centrality_B,Events=centrality_E)
+centrality_correlations <- lapply(cor_inputs,function(x) suppressWarnings(cor(x,method="pearson")))
+centrality_cor_pooled <- centrality_correlations$Pooled
+centrality_cor_within <- centrality_correlations$Within
+centrality_cor_between <- centrality_correlations$Between
+centrality_cor_events <- centrality_correlations$Events
+for(nm in names(centrality_correlations)) {
+  write.csv(centrality_correlations[[nm]],file.path(out_dir,paste0("amorem_centrality_cor_",tolower(nm),".csv")))
+  cat("\n",nm,"correlation (",nrow(cor_inputs[[nm]])," rows)\n",sep="")
+  print(round(centrality_correlations[[nm]],3))
+}
+centrality_orthogonality <- bind_rows(lapply(3:4,function(j){
+  z <- centrality_Z[,j]; x <- centrality_Z[,1:2,drop=FALSE]
+  variance <- sum(z^2)
+  frac <- if (variance>0) sum(qr.resid(qr(x),z)^2)/variance else NA_real_
+  data.frame(metric=centrality_labels[j],degree_projection_r2=1-frac,residual_variance_fraction=frac)
+}))
+write.csv(centrality_orthogonality,file.path(out_dir,"amorem_centrality_orthogonality.csv"),row.names=FALSE)
+centrality_audit_vars <- paste0("receiver_combined_",c("indegree","outdegree","log_indegree","log_outdegree",
+  "authority","pagerank","pagerank_1000","log_pagerank"))
+theory_max <- c(Inf,Inf,Inf,Inf,1,1,1000,log1p(1000))
+centrality_ranges <- bind_rows(lapply(seq_along(centrality_audit_vars),function(j){
+  v <- centrality_audit_vars[j]
+  bind_rows(lapply(c("Pooled","Events","Alternatives"),function(group){
+    x <- joint_dat[[v]][switch(group,Pooled=rep(TRUE,nrow(joint_dat)),Events=joint_dat$event==1L,Alternatives=joint_dat$event==0L)]
+    q <- quantile(x,c(.01,.05,.25,.5,.75,.95,.99),names=FALSE)
+    data.frame(variable=v,group=group,n=length(x),theoretical_min=0,theoretical_max=theory_max[j],
+      min=min(x),max=max(x),mean=mean(x),sd=sd(x),p01=q[1],p05=q[2],p25=q[3],
+      median=q[4],p75=q[5],p95=q[6],p99=q[7],proportion_zero=mean(x==0))
+  }))
+}))
+stopifnot(all(centrality_ranges$min>=-1e-10),
+  all(centrality_ranges$max<=centrality_ranges$theoretical_max+1e-9))
+write.csv(centrality_ranges,file.path(out_dir,"amorem_centrality_ranges.csv"),row.names=FALSE)
+print(centrality_ranges)
+
+plot_dir <- file.path(out_dir,"figures_v20")
+dir.create(plot_dir,recursive=TRUE,showWarnings=FALSE)
+png_plot <- function(name,fun,width=1800,height=1400,res=160) {
+  path <- file.path(plot_dir,paste0(name,".png"))
+  grDevices::png(path,width=width,height=height,res=res)
+  on.exit(grDevices::dev.off())
+  fun()
+  invisible(path)
+}
+corr_palette <- colorRampPalette(c("#2563EB","#F8FAFC","#BE123C"))(101)
+heatmap_one <- function(M,nm) {
+  plot.new(); plot.window(xlim=c(.5,4.5),ylim=c(.5,4.5),asp=1)
+  for(i in 1:4) for(j in 1:4) {
+    r <- M[i,j]; yi <- 5-i
+    fill <- if (is.finite(r)) corr_palette[1L+round(100*(r+1)/2)] else "#D1D5DB"
+    rect(j-.5,yi-.5,j+.5,yi+.5,col=fill,border="white")
+    text(j,yi,if(is.finite(r)) sprintf("%.2f",r) else "NA",
+      col=if(is.finite(r)&&abs(r)>.66)"white" else "#17202A",cex=.95)
+  }
+  axis(1,1:4,labels=centrality_labels,las=2,cex.axis=.7,tick=FALSE)
+  axis(2,4:1,labels=centrality_labels,las=2,cex.axis=.7,tick=FALSE)
+  title(main=paste0(nm," (n = ",nrow(cor_inputs[[nm]]),")"),line=1)
+}
+png_plot("centrality_four_correlations",function(){
+  par(mfrow=c(2,2),mar=c(6,7,3,1),oma=c(2,0,1,0))
+  for(nm in names(centrality_correlations)) heatmap_one(centrality_correlations[[nm]],nm)
+  mtext("Common scale: blue = -1, white = 0, red = +1; grey = undefined",side=1,outer=TRUE,line=.5)
+})
+hist_panel <- function(x,label) {
+  hist(x,breaks=40,col="#64748B",border="white",main=label,xlab="Value")
+  abline(v=median(x),col="#C2410C",lwd=2,lty=2)
+}
+ecdf_panel <- function(x,label) {
+  plot(ecdf(x[joint_dat$event==1L]),col="#245D80",lwd=2,verticals=TRUE,do.points=FALSE,
+    xlim=range(x),main=label,xlab="Value",ylab="Empirical CDF")
+  lines(ecdf(x[joint_dat$event==0L]),col="#D48543",lwd=2,verticals=TRUE,do.points=FALSE)
+  legend("bottomright",c("Observed","Alternatives"),col=c("#245D80","#D48543"),lty=1,bty="n",cex=.75)
+}
+png_plot("centrality_distributions",function(){
+  par(mfrow=c(2,2),mar=c(4,4,3,1))
+  for(j in 1:4) hist_panel(centrality_X[,j],centrality_labels[j])
+})
+png_plot("centrality_ecdfs",function(){
+  par(mfrow=c(2,2),mar=c(4,4,3,1))
+  for(j in 1:4) ecdf_panel(centrality_X[,j],centrality_labels[j])
+})
+png_plot("raw_and_transformed_pagerank",function(){
+  par(mfrow=c(1,2),mar=c(4,4,3,1))
+  hist_panel(joint_dat$receiver_combined_pagerank,"Raw PageRank")
+  hist_panel(joint_dat$receiver_combined_log_pagerank,"log(1 + 1000 x PageRank)")
+})
+panel_hist <- function(x,...) {
+  usr <- par("usr"); on.exit(par(usr=usr))
+  par(usr=c(usr[1:2],0,1.25))
+  h <- hist(x,plot=FALSE,breaks=40); y <- h$counts/max(h$counts)
+  rect(head(h$breaks,-1),0,tail(h$breaks,-1),y,col="#94A3B8",border="white")
+}
+panel_corr <- function(x,y,...) {
+  usr <- par("usr"); on.exit(par(usr=usr)); par(usr=c(0,1,0,1))
+  z <- suppressWarnings(cor(x,y))
+  text(.5,.5,if(is.finite(z)) sprintf("r = %.3f",z) else "undefined",cex=1)
+}
+panel_points <- function(x,y,...) points(x,y,pch=16,cex=.35,col=adjustcolor("#245D80",alpha.f=.12))
+for(nm in names(cor_inputs)) {
+  local({ key <- nm; x <- cor_inputs[[key]]
+    png_plot(paste0("centrality_pairs_",tolower(key)),function(){
+      pairs(x,lower.panel=panel_points,upper.panel=panel_corr,diag.panel=panel_hist,
+        main=paste("Centrality associations:",key))
+    },width=2000,height=2000,res=170)
+  })
+}
+png_plot("bounded_recency_distributions",function(){
+  par(mfrow=c(2,2),mar=c(4,4,3,1))
+  for(v in unname(recency_features)) {
+    x <- joint_dat[[v]]
+    hist(x,breaks=seq(0,1,length.out=26),include.lowest=TRUE,col="#64748B",
+      border="white",main=paste(v,"\n",sprintf("%.1f%% at 1",100*mean(x==1))),
+      xlab="Bounded elapsed time (0–1)")
+  }
+})
+png_plot("receiver_random_intercepts",function(){
+  par(mfrow=c(2,2),mar=c(4,4,3,1))
+  for(id in primary_ids[primary_re]) {
+    x <- receiver_effects$random_intercept[receiver_effects$model_id==id]
+    if(length(x)) {hist_panel(x,paste(id,"receiver intercepts"));abline(v=0,lty=3)}
+    else {plot.new();title(main=paste(id,"not fitted"))}
+  }
+})
+knitr::include_graphics(file.path(plot_dir,c("centrality_four_correlations.png","centrality_distributions.png",
+  "centrality_ecdfs.png","raw_and_transformed_pagerank.png","bounded_recency_distributions.png",
+  "receiver_random_intercepts.png")))
+```
+
+## 14.2 · Quantifying effect sizes
+
+For every estimated fixed-effect design column, the mean absolute deviation is
+$\operatorname{MAD}(X_k)=N^{-1}\sum_i|X_{ik}-\bar X_k|$. Use the actual
+unscaled modelling column across all candidate rows, including transformed variables,
+treatment contrasts and interaction products, not the numerical scaled/centred matrix
+used by the solver. Multiply it by the coefficient restored to the same units,
+$ES_k=\widehat\beta_k\operatorname{MAD}(X_k)$. Rank by $|ES_k|$ but display the sign.
+This describes a scale-adjusted linear predictor contribution, not a causal effect
+or probability change. Wald p-values are approximate in mixed models and exploratory
+after separation screening. A complementary within-choice-set MAD is exported as
+a diagnostic; the requested primary ranking uses conventional pooled MAD.
+Random intercepts and unidentifiable columns are not given fictitious p-values.
+
+```{r effect-sizes}
+mean_abs_deviation <- function(x) mean(abs(x-mean(x)))
+effect_sizes <- bind_rows(lapply(primary_ids,function(id){
+  spec <- joint_registry[match(id,joint_registry$model_id),]
+  X <- formula_matrix(spec$rhs,joint_dat)
+  b <- joint_coefficients %>% filter(model_id==id,status=="Estimated")
+  if(!nrow(b)) return(data.frame(model_id=character(),Covariate=character(),MAD=numeric(),
+    Coefficient=numeric(),p_value=numeric(),Effect_size=numeric(),Within_MAD=numeric(),Within_effect_size=numeric()))
+  X <- X[,b$parameter,drop=FALSE]
+  mad <- apply(X,2L,mean_abs_deviation)
+  wmad <- colMeans(abs(within_center(X,joint_dat$event_id)))
+  stopifnot(identical(names(mad),b$parameter),all(is.finite(mad)),all(mad>=0))
+  data.frame(model_id=id,Covariate=b$parameter,MAD=unname(mad),Coefficient=b$estimate,
+    p_value=b$p_value,Effect_size=unname(mad)*b$estimate,Within_MAD=unname(wmad),
+    Within_effect_size=unname(wmad)*b$estimate) %>% arrange(desc(abs(Effect_size)),Covariate)
+}))
+overleaf_dir <- file.path(out_dir,"overleaf_tables")
+dir.create(overleaf_dir,recursive=TRUE,showWarnings=FALSE)
+# Current-run, Overleaf-ready correlation tables and specification/variance summaries.
+for(nm in names(centrality_correlations)) {
+  M <- centrality_correlations[[nm]]
+  tab <- data.frame(Covariate=rownames(M),M,check.names=FALSE)
+  tex <- knitr::kable(tab,format="latex",booktabs=TRUE,escape=TRUE,digits=3,
+    caption=paste(nm,"Pearson correlations; n =",nrow(cor_inputs[[nm]])))
+  writeLines(as.character(tex),file.path(overleaf_dir,paste0("centrality_cor_",tolower(nm),".tex")))
+}
+tab_var <- receiver_variance[,c("model_id","receiver_count","receiver_sd","receiver_variance","estimation_status")]
+writeLines(as.character(knitr::kable(tab_var,format="latex",booktabs=TRUE,escape=TRUE,digits=5,
+  caption="Receiver random-effect variance components")),file.path(overleaf_dir,"receiver_variance.tex"))
+write.csv(effect_sizes,file.path(out_dir,"amorem_effect_sizes_all.csv"),row.names=FALSE)
+effect_tables <- setNames(lapply(primary_ids,function(id) {
+  tab <- effect_sizes %>% filter(model_id==id) %>% select(Covariate,MAD,Coefficient,p_value,Effect_size)
+  stopifnot(nrow(tab)==sum(joint_coefficients$model_id==id & joint_coefficients$status=="Estimated"),
+    all(abs(tab$Effect_size-tab$MAD*tab$Coefficient)<1e-10),
+    all(diff(abs(tab$Effect_size))<=1e-12))
+  write.csv(tab,file.path(out_dir,paste0("amorem_effect_sizes_",id,".csv")),row.names=FALSE)
+  out <- tab
+  if (!nrow(out)) out <- data.frame(Covariate="No estimated coefficients (see fit status)",MAD=NA_real_,
+    Coefficient=NA_real_,p_value=NA_real_,Effect_size=NA_real_)
+  out$p_value <- ifelse(is.na(out$p_value),"",formatC(out$p_value,format="e",digits=3))
+  names(out) <- c("Covariate","MAD","Linear coefficient","p-value","Effect size")
+  tex <- knitr::kable(out,format="latex",longtable=TRUE,booktabs=TRUE,escape=TRUE,digits=5,
+    caption=paste(id,"MAD-adjusted fixed effects, ordered by absolute effect size"))
+  writeLines(as.character(tex),file.path(overleaf_dir,paste0("effect_sizes_",id,".tex")))
+  tab
+}),primary_ids)
+# Reuse generated LaTeX tables via \input{...}; requires booktabs and longtable.
+for(id in primary_ids) {cat("\n",id," effect sizes\n"); print(effect_tables[[id]])}
+```
+
+## 15 · Dashboard Excel
+
+The seven existing sheet names and their order are retained; effect-size and receiver-effect sheets follow. All sheets, including
+Dataset Overview, are generated entirely from current-run data. Main-effect rows report a whole
+feature test against the fixed-sample null; interaction rows report the additional
+interaction block against the appropriate lower-order model, not the significance
+of the full model. All AIC values refer to the full fitted model; positive Delta
+AIC favours the full model over the stated comparison. Smooth-model tests are
+approximate. UBRE is only populated if actually returned by the fit; REML is not
+UBRE and should not be compared across different fixed-effect structures.
+
+```{r dashboard-excel}
+library(openxlsx)
+excel_path <- file.path(out_dir, "amorem_dashboard.xlsx")
+# The workbook is an output only. Guard against overwriting the source workbook.
+stopifnot(!identical(normalizePath(excel_path, mustWork = FALSE), file_path))
+wb <- createWorkbook()
+original_sheets <- c("Dataset Overview", "Univariate REMs")
+for (sheet in original_sheets) addWorksheet(wb, sheet)
+univariate_group_order <- c("Institution", "Event Type", "Endogenous", "Temporal", "Transitivity", "Dyadic Similarity",
+  "Procedural Main Effects", "Procedural × Institution Interactions", "Event Type × Sender", "Event Type × Receiver",
+  "Event Type × Institution Pair", "Event Type × Endogenous", "Event Type × Temporal",
+  "Event Type × Transitivity", "Event Type × Dyadic Similarity", "Event Type × Procedural" ,
+  "Additional F2 interaction screens", "Time-varying effects")
+stopifnot(all(individual_rem_results$group %in% univariate_group_order))
+summary_table <- individual_rem_results %>%
+  arrange(match(group, univariate_group_order)) %>%
+  select(Group = group, Feature = label, `Feature Code` = feature, `Model Formula` = rhs,
+    `Underlying Construction` = construction, `Estimation Method` = estimation_method,
+    `Estimation Dataset` = estimation_dataset, `Events (N)` = n_events, Controls = n_controls,
+    `Candidate Observations` = n_rows, `Informative Choice Sets` = n_informative,
+    `Controls per Case` = controls_per_case, Coefficient = coefficient, `Z-value` = z_value,
+    `P-value` = p_value, EDF = edf, `Ref. DF` = ref_df, `Chi-squared` = chi_squared,
+    `Cox Residual Deviance` = residual_deviance, `Likelihood Deviance` = likelihood_deviance,
+    `Log-Likelihood` = log_likelihood, AIC = aic, BIC = bic, UBRE = ubre,
+    `Smoothing Criterion` = smoothing_criterion, `Smoothing Criterion Value` = smoothing_criterion_value,
+    `Effect Test` = test_used, `Reduced Formula` = reduced, `Reduced Log-Likelihood` = comparison_loglik,
+    `Delta AIC (reduced - full)` = delta_aic, `Full Design Rank` = rank_full, `Reduced Design Rank` = rank_reduced,
+    `Basis Dimension (k)` = basis_dimension, `Estimation Status` = estimation_status, Detail = detail, `Log p-value` = log_p)
+stopifnot(nrow(summary_table) == length(features_to_test), !anyDuplicated(summary_table$`Feature Code`))
+target <- "Univariate REMs"
+hs <- createStyle(fontColour = "#FFFFFF", fgFill = "#243B53", textDecoration = "Bold", wrapText = TRUE)
+writeData(wb, target, summary_table, withFilter = TRUE, keepNA = FALSE, headerStyle = hs)
+widths <- c(36, 55, 43, 54, 75, 20, 22, 13, 13, 17, 17, 15, 14, 13, 13, 12, 12, 15,
+            20, 20, 19, 15, 15, 15, 20, 22, 39, 51, 20, 20, 16, 16, 16, 25, 80, 18)
+stopifnot(length(widths) == ncol(summary_table))
+setColWidths(wb, target, cols = seq_len(ncol(summary_table)), widths = widths)
+freezePane(wb, target, firstActiveRow = 2L, firstActiveCol = 3L)
+result_rows <- seq_len(nrow(summary_table)) + 1L
+text_cols <- which(vapply(summary_table, is.character, logical(1)))
+num_cols <- setdiff(which(vapply(summary_table, is.numeric, logical(1))), match("P-value", names(summary_table)))
+addStyle(wb, target, createStyle(wrapText = TRUE, valign = "center"), rows = result_rows, cols = text_cols, gridExpand = TRUE)
+addStyle(wb, target, createStyle(numFmt = "0.0000"), rows = result_rows, cols = num_cols, gridExpand = TRUE)
+addStyle(wb, target, createStyle(numFmt = "0.00E+00"), rows = result_rows,
+  cols = match("P-value", names(summary_table)), gridExpand = TRUE)
+count_cols <- match(c("Events (N)", "Controls", "Candidate Observations", "Informative Choice Sets",
+  "Full Design Rank", "Reduced Design Rank", "Basis Dimension (k)"), names(summary_table))
+addStyle(wb, target, createStyle(numFmt = "0"), rows = result_rows, cols = count_cols, gridExpand = TRUE)
+setRowHeights(wb, target, rows = 1L, heights = 33)
+wrapped_lines <- function(value, width) vapply(strwrap(ifelse(is.na(value), "", value), width = width, simplify = FALSE), length, integer(1))
+height <- pmax(1, wrapped_lines(summary_table$Feature, 49L), wrapped_lines(summary_table$Group, 31L),
+  wrapped_lines(summary_table$`Model Formula`, 49L), wrapped_lines(summary_table$`Underlying Construction`, 68L),
+  wrapped_lines(summary_table$Detail, 73L))
+setRowHeights(wb, target, rows = result_rows, heights = pmin(409, 9 + 14 * height))
+# Reconstruct the Dataset Overview from the original input and the current run.
+# Separate raw recorded rows from the cleaned network; never carry historical
+# v15/v16/v17 results forward into a newly generated workbook.
+raw_type <- tolower(trimws(as.character(events_raw$edge_type)))
+raw_source <- trimws(as.character(events_raw$source))
+raw_target <- trimws(as.character(events_raw$target))
+raw_date <- to_date(events_raw$date)
+raw_recorded <- !is.na(raw_type) & raw_type %in% c("citation", "appeal") &
+  !is.na(raw_source) & nzchar(raw_source) & !is.na(raw_target) &
+  nzchar(raw_target) & !is.na(raw_date)
+inst_counts <- table(factor(as.character(nodes_clean$node_type), levels = c("CJEU", "EC", "GC")))
+base_overview <- data.frame(
+  Statistic = c("Nodes (total)", "Nodes: CJEU", "Nodes: EC", "Nodes: GC",
+    "Citation events (raw)", "Appeal events (raw)", "Total events (raw)",
+    "Earliest document date", "Latest document date",
+    "Distinct citing / appealing senders", "Distinct cited / appealed receivers",
+    "Raw node sheet rows", "Raw event sheet rows", "Raw event definition",
+    "Nodes in analysed network", "Citation events (analysed)", "Appeal events (analysed)",
+    "Total events (analysed)", "Earliest analysed event date", "Latest analysed event date"),
+  Value = as.character(c(nrow(nodes_clean), unname(inst_counts),
+    sum(raw_recorded & raw_type == "citation"), sum(raw_recorded & raw_type == "appeal"),
+    sum(raw_recorded), format(min(nodes_clean$node_date)), format(max(nodes_clean$node_date)),
+    n_distinct(events$sender), n_distinct(events$receiver),
+    nrow(nodes_raw), nrow(events_raw), "Nonempty sender/receiver, valid date and citation/appeal type; before filtering",
+    nrow(nodes_clean), sum(events$status == "citation"), sum(events$status == "appeal"),
+    nrow(events), format(min(events$event_date)), format(max(events$event_date)))),
+  stringsAsFactors = FALSE)
+stopifnot(nrow(base_overview) == 20L)
+status <- individual_rem_status$status
+new_overview <- data.frame(Statistic = c("v20 observed events", "v20 observed citations", "v20 observed appeals",
+  "v20 choice sets", "v20 cases", "v20 controls", "v20 candidate observations", "v20 requested controls per case",
+  "v20 sampling seed", "v20 estimation framework", "v20 registered univariate features",
+  "v20 parametric specifications", "v20 nonlinear specifications", "v20 time-varying specifications", "v20 fitted specifications",
+  "v20 non-estimable specifications", "v20 failed or unstable specifications", "v20 common null log-likelihood",
+  "v20 common null likelihood deviance", "v20 temporal missing-history handling", "v20 omnibus reporting"),
+  Value = as.character(c(sum(model_data_k5$event == 1L),
+    sum(model_data_k5$event == 1L & model_data_k5$status == "citation"),
+    sum(model_data_k5$event == 1L & model_data_k5$status == "appeal"),
+    n_distinct(model_data_k5$event_id), sum(model_data_k5$event == 1L), sum(model_data_k5$event == 0L),
+    nrow(model_data_k5), k, 42L, "Stratified mgcv GAM Cox PH (REML)", nrow(summary_table),
+    sum(!feature_metadata$nonlinear & !feature_metadata$time_varying), sum(feature_metadata$nonlinear), sum(feature_metadata$time_varying), sum(status == "Fitted"),
+    sum(status %in% c("Interaction not identifiable", "No eligible choice sets", "Constant within choice sets", "Insufficient smooth support", "Time-varying effect not identifiable")),
+    sum(status %in% c("Fit failed", "Unstable fit", "Likelihood validation failed", "Separation detected; inference invalid")),
+    null_loglik(model_data_k5), -2 * null_loglik(model_data_k5),
+    "Bounded recency (c=5000 days); absent history=1; fixed choice sets", "Constant screens: LRT; TV screens: heuristic conditional Wald for time deviations")))
+joint_overview <- data.frame(Statistic=c("v20 primary centrality models","v20 primary foundational/joint models",
+  "v20 reduced models","v20 joint models fitted","v20 joint models failed","v20 total registered specifications",
+  "v20 receiver RE backend","v20 recency scale in days"),
+  Value=as.character(c(4L,5L,nrow(joint_registry)-9L,sum(joint_results$estimation_status=="Fitted"),
+    sum(joint_results$estimation_status!="Fitted"),nrow(summary_table)+nrow(joint_results),re_backend,recency_c_days)))
+new_overview <- rbind(new_overview, joint_overview)
+overview <- rbind(base_overview, new_overview)
+writeData(wb, "Dataset Overview", overview, headerStyle = hs)
+setColWidths(wb, "Dataset Overview", cols = 1:2, widths = c(54, 65))
+freezePane(wb, "Dataset Overview", firstRow = TRUE)
+# Add the five joint-analysis sheets in the original dashboard order.
+# Every fit statistic uses the full fixed-sample likelihood. Positive delta
+# values in comparison sheets favour the full model; log p retains precision.
+add_panel <- function(sheet, title, tab, start = 1L, widths = NULL) {
+  writeData(wb, sheet, title, startRow = start, colNames = FALSE)
+  addStyle(wb, sheet, createStyle(fontColour = "#243B53", textDecoration = "Bold", fontSize = 12),
+    rows = start, cols = 1L)
+  writeData(wb, sheet, tab, startRow = start + 1L, headerStyle = hs, keepNA = FALSE)
+  setRowHeights(wb, sheet, rows = start + 1L, heights = 32)
+  if (nrow(tab)) {
+    rows <- seq_len(nrow(tab)) + start + 1L
+    nc <- which(vapply(tab, is.numeric, logical(1)))
+    if (length(nc)) addStyle(wb, sheet, createStyle(numFmt = "0.0000"), rows = rows, cols = nc, gridExpand = TRUE)
+    pcols <- which(names(tab) %in% c("P-value", "Null p-value", "p_value"))
+    if (length(pcols)) addStyle(wb, sheet, createStyle(numFmt = "0.00E+00"), rows = rows, cols = pcols, gridExpand = TRUE)
+    # Display underflowed p-values using the separate log-p column.
+    counts <- which(names(tab) %in% c("Events", "Controls", "Observations", "Parameters", "Informative choice sets", "Reduced rank", "Full rank", "DF"))
+    if (length(counts)) addStyle(wb, sheet, createStyle(numFmt = "0"), rows = rows, cols = counts, gridExpand = TRUE)
+    tx <- which(vapply(tab, is.character, logical(1)))
+    if (length(tx)) addStyle(wb, sheet, createStyle(wrapText = TRUE, valign = "center"), rows = rows, cols = tx, gridExpand = TRUE)
+    if (!is.null(widths) && length(tx)) {
+      h <- rep(1L, nrow(tab))
+      for (j in tx) h <- pmax(h, wrapped_lines(tab[[j]], max(10L, floor(widths[j] - 3))))
+      setRowHeights(wb, sheet, rows = rows, heights = pmin(409, 8 + 14 * h))
+    }
+  }
+  if (!is.null(widths)) setColWidths(wb, sheet, cols = seq_len(ncol(tab)), widths = widths)
+  start + nrow(tab) + 4L
+}
+model_display <- function(x) x %>% select(Model=model_id,Specification=label,Formula=rhs,
+  `Random effect`=random_effect,Events=n_events,Controls=n_controls,Observations=n_rows,
+  `Fixed design rank`=design_rank,EDF=edf,`Conditional log-likelihood`=log_likelihood,
+  `Likelihood deviance`=likelihood_deviance,`Cox residual deviance`=residual_deviance,
+  `Conditional AIC`=aic,`Conditional BIC`=bic,`Integrated log-likelihood`=integrated_loglik,
+  `Integrated AIC`=integrated_aic,`Integrated BIC`=integrated_bic,`Receiver SD`=receiver_sd,
+  `Receiver variance`=receiver_variance,Method=estimation_method,Status=estimation_status,Detail=detail)
+centrality_tab <- model_display(filter(joint_results,family=="Centrality"))
+foundational_tab <- model_display(filter(joint_results,family=="Foundational"))
+new_sheets <- c("Centrality Joint Models","Centrality Comparison","Foundational Joint Models",
+  "Foundational Coefficients","Foundational Comparison","Effect Sizes","Receiver Random Effects")
+for(sheet in new_sheets) addWorksheet(wb,sheet)
+add_panel(new_sheets[1],"Centrality models",centrality_tab)
+r <- add_panel(new_sheets[2],"Nested centrality comparisons",centrality_comparison)
+for(nm in names(centrality_correlations)) {
+  M <- centrality_correlations[[nm]]
+  r <- add_panel(new_sheets[2],paste(nm,"Pearson correlation"),data.frame(Covariate=rownames(M),M,check.names=FALSE),r)
+}
+r <- add_panel(new_sheets[2],"Within-choice residual variance after degree projection",centrality_orthogonality,r)
+r <- add_panel(new_sheets[2],"Actual centrality ranges and distributions",centrality_ranges,r)
+add_panel(new_sheets[2],"Centrality coefficients (original scale)",filter(joint_coefficients,family=="Centrality"),r)
+r <- add_panel(new_sheets[3],"Primary models F0, F1, J1, J2, J3",foundational_tab)
+add_panel(new_sheets[3],"Requested formula terms and audit status",foundational_matrix,r)
+r <- add_panel(new_sheets[4],"Fixed-effect estimates on original scales",filter(joint_coefficients,model_id %in% primary_ids))
+r <- add_panel(new_sheets[4],"Structural/rank/separation audit",filter(joint_design_audit,model_id %in% primary_ids),r)
+add_panel(new_sheets[4],"Separation screening decisions",screening_steps,r)
+add_panel(new_sheets[5],"Model progression and ablations | positive delta favours full model",foundational_comparison)
+r <- 1L
+for(id in primary_ids) r <- add_panel(new_sheets[6],paste(id,"MAD x linear coefficient"),effect_tables[[id]],r)
+r <- add_panel(new_sheets[7],"Receiver variance components",receiver_variance)
+add_panel(new_sheets[7],"Receiver-specific estimated intercepts (primary models)",receiver_effects,r)
+for(sheet in new_sheets) {
+  freezePane(wb,sheet,firstActiveRow=3L,firstActiveCol=2L)
+  setColWidths(wb,sheet,cols=1:25,widths=21)
+  setColWidths(wb,sheet,cols=1:3,widths=c(30,46,50))
+}
+# Individual time-varying outputs are preserved in the original sheet.
+r <- nrow(summary_table)+5L
+r <- add_panel(target,"Individual TV: constant versus varying coefficients",tv_comparisons,r)
+r <- add_panel(target,"Individual TV: heuristic conditional effect and deviation tests",tv_effects,r)
+add_panel(target,"Individual TV: coefficient curves and support counts",tv_curves,r)
+expected_sheets <- c(original_sheets,new_sheets)
+stopifnot(identical(names(wb),expected_sheets))
+
+check_path <- tempfile(pattern = "dashboard_v20_", tmpdir = out_dir, fileext = ".xlsx")
+saveWorkbook(wb, check_path, overwrite = TRUE)
+stopifnot(identical(getSheetNames(check_path), names(wb)))
+reopened <- as.data.frame(readxl::read_excel(check_path, sheet = "Dataset Overview", col_types = "text", .name_repair = "minimal"))
+check_summary <- readxl::read_excel(check_path, sheet = target, range = cellranger::cell_limits(c(1L,1L),c(nrow(summary_table)+1L,ncol(summary_table))))
+stopifnot(identical(names(reopened), names(overview)),
+          identical(as.character(reopened$Statistic), as.character(overview$Statistic)),
+          identical(as.character(reopened$Value), as.character(overview$Value)),
+          nrow(check_summary) == length(features_to_test), ncol(check_summary) == ncol(summary_table),
+          identical(as.character(check_summary$`Feature Code`), as.character(summary_table$`Feature Code`)))
+check_centrality <- readxl::read_excel(check_path, sheet = "Centrality Joint Models", skip = 1L, n_max = 4L)
+check_foundational <- readxl::read_excel(check_path, sheet = "Foundational Joint Models", skip = 1L, n_max = 5L)
+check_comparison <- readxl::read_excel(check_path, sheet = "Foundational Comparison", skip = 1L, n_max = nrow(foundational_comparison))
+stopifnot(identical(as.character(check_centrality$Model), paste0("C", 0:3)),
+  identical(as.character(check_foundational$Model), primary_ids),
+  nrow(check_comparison) == nrow(foundational_comparison), identical(getSheetNames(check_path), expected_sheets))
+if (!file.copy(check_path, excel_path, overwrite = TRUE)) stop("Unable to save Dashboard")
+unlink(check_path)
+cat("Dashboard:", excel_path, "\n")
+```
+
+## 16 · Individual covariate distributions
+
+Descriptive distributions are retained for the individual underlying covariates,
+including factors and bounded temporal values. Interaction models are reported
+as omnibus tests in the workbook rather than as individual cell distributions.
+
+```{r individual-distributions}
+distribution_root <- file.path(out_dir, "individual_distributions")
+dir.create(distribution_root, recursive = TRUE, showWarnings = FALSE)
+
+plot_scale <- function(feature, x = model_data[[base_feature(feature)]]) {
+  counts <- c("receiver_combined_indegree", "receiver_combined_outdegree", "receiver_combined_incoming_5y",
+    "transitivity_count", "transitivity_twopath_count", "sending_balance_count",
+    "historic_co_citation_count")
+  if (feature %in% counts) return("Count")
+  if (is.factor(x)) return("Categorical")
+  if (length(x) && is_binary(x)) return("Binary")
+  "Continuous"
+}
+
+plot_label <- function(feature) {
+  label <- feature_metadata$label[match(feature, feature_metadata$feature)]
+  ifelse(is.na(label), feature, gsub("→", "to", label, fixed = TRUE))
+}
+
+category_label <- function(feature, value) {
+  if (feature == "status") return(tools::toTitleCase(value))
+  value
+}
+
+plot_units <- function(feature, scale) {
+  if (scale == "Binary") return("Indicator value")
+  if (scale == "Count") {
+    return(switch(feature,
+      receiver_combined_indegree = "Number of incoming events",
+      receiver_combined_outdegree = "Number of outgoing events",
+      receiver_combined_incoming_5y = "Number of incoming events in the previous five years",
+      transitivity_count = "Number of one-intermediary paths",
+      transitivity_twopath_count = "Number of two-intermediary paths",
+      sending_balance_count = "Number of shared cited authorities",
+      historic_co_citation_count = "Number of historical co-citation instances"))
+  }
+  if (feature == "receiver_age_years") return("Age in years")
+  if (feature == "receiver_age_log") return("log(1 + age in years)")
+  if (feature %in% unname(recency_features)) return("Bounded elapsed time (0–1; no history = 1)")
+  if (feature %in% paste0(unname(recency_features), "_log")) return("log(1 + bounded recency)")
+  if (grepl("_prop_10pp$", feature)) return("Proportion in units of 10 percentage points")
+  if (grepl("_prop$", feature)) return("Proportion (0 to 1)")
+  if (grepl("_log_count$", feature)) return("log(1 + count)")
+  if (feature %in% c("receiver_combined_log_indegree", "receiver_combined_log_outdegree")) {
+    return("log(1 + event count)")
+  }
+  if (feature == "receiver_combined_log_pagerank") return("log(1 + 1,000 × PageRank)")
+  if (feature == "receiver_combined_pagerank_1000") return("PageRank × 1,000")
+  if (scale == "Categorical") return("Category")
+  "Covariate value"
+}
+
+draw_distribution <- function(feature, levels, percent, scale) {
+  path <- file.path(distribution_root, paste0(tolower(scale), "__", feature, ".png"))
+  grDevices::png(path, width = 1450, height = 900, res = 145)
+  on.exit(grDevices::dev.off())
+  ratio_panel <- scale %in% c("Count", "Continuous") && length(levels) > 1L
+  if (ratio_panel) layout(matrix(1:2, ncol = 1), heights = c(1.65, 1))
+  colours <- c("#245D80", "#D48543")
+  par(mar = c(if (ratio_panel) 5 else 6, 4.6, 4.2, 1.1), las = 1)
+  title <- paste(scale, "·", plot_label(feature))
+  bars <- barplot(percent, beside = TRUE, ylim = c(0, max(percent) * 1.28),
+                 col = colours, border = NA,
+                 ylab = "% within choice or alternative group",
+                 xlab = plot_units(feature, scale),
+                 main = paste(strwrap(title, width = 77), collapse = "\n"))
+  axis(1, at = colMeans(bars), labels = levels, cex.axis = if (length(levels) > 6L) .68 else .82)
+  legend("topright", c("Observed choice", "Sampled alternative"), fill = colours, bty = "n")
+  if (ratio_panel) {
+    ratio <- ifelse(percent[2L, ] > 0, percent[1L, ] / percent[2L, ], NA_real_)
+    if (any(is.finite(ratio))) {
+      par(mar = c(3.7, 4.6, 1.2, 1.1))
+      plot(seq_along(levels), ratio, type = "b", pch = 19, xaxt = "n",
+           ylim = range(c(1, ratio), finite = TRUE), xlab = "", ylab = "Observed / alternative")
+      abline(h = 1, lty = 2, col = "#8A9BA7")
+      axis(1, at = seq_along(levels), labels = levels, cex.axis = .68)
+    }
+  }
+}
+
+distribution_feature <- function(feature) {
+  dat <- model_data_k5
+  x <- dat[[feature]]
+  if (!length(x)) return(NULL)
+  scale <- plot_scale(feature, x)
+  if (is.factor(x)) {
+    x <- droplevels(x)
+    bins <- as.integer(x)
+    labels <- category_label(feature, levels(x))
+  } else if (is_binary(x)) {
+    bins <- x + 1L
+    labels <- c("0", "1")
+  } else {
+    values <- sort(unique(x))
+    if (length(values) <= 10L) {
+      bins <- match(x, values)
+      labels <- format(signif(values, 4L), trim = TRUE)
+    } else if (scale == "Count") {
+      cuts <- c(-.5, .5, 1.5, 4.5, 9.5, 19.5, 49.5, 199.5, Inf)
+      bins <- cut(x, breaks = cuts, labels = FALSE)
+      labels <- c("0", "1", "2–4", "5–9", "10–19", "20–49", "50–199", "200+")
+      keep <- sort(unique(bins))
+      bins <- match(bins, keep)
+      labels <- labels[keep]
+    } else {
+      cuts <- unique(as.numeric(quantile(x, probs = seq(0, 1, length.out = 9L))))
+      bins <- cut(x, breaks = cuts, labels = FALSE, include.lowest = TRUE)
+      endpoints <- format(signif(cuts, 4L), trim = TRUE)
+      labels <- paste(head(endpoints, -1L), tail(endpoints, -1L), sep = "–")
+    }
+  }
+  counts <- rbind(
+    tabulate(bins[dat$event == 1L], nbins = length(labels)),
+    tabulate(bins[dat$event == 0L], nbins = length(labels))
+  )
+  percent <- 100 * counts / rowSums(counts)
+  if (length(unique(x)) > 1L) draw_distribution(feature, labels, percent, scale)
+  data.frame(feature, label = plot_label(feature), scale, value_or_bin = labels,
+             observed_choices = counts[1L, ], sampled_alternatives = counts[2L, ],
+             observed_percent = percent[1L, ], alternative_percent = percent[2L, ])
+}
+
+distribution_summary <- bind_rows(lapply(unique(na.omit(feature_metadata$variable[!feature_metadata$nonlinear])), distribution_feature))
+write.csv(distribution_summary, file.path(distribution_root, "individual_distribution_summary.csv"),
+          row.names = FALSE)
+```
+
+---
+
+## 17 · Deferred analyses
+
+Calendar-time-varying and spline joint effects, correlated or event-type-specific
+receiver random effects, alternative activity windows and automated selection remain
+deferred. Individual time-varying effects remain exploratory. The J3 specification
+means event-type-specific fixed effects with a shared receiver intercept; a single
+global scalar multiplier is not imposed. The conditional and integrated mixed-model
+likelihoods are labelled separately; failed fits and excluded columns are reported.
